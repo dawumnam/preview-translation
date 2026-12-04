@@ -32,6 +32,7 @@ Each episode needs the script as `.hwpx` and the video. `delivered` is optional:
 
 ```bash
 bun bench/bench.ts run <name>              # all episodes at the same time, answer keys hidden, then score
+for id in 1022 1023 1024; do bun bench/bench.ts run <name> $id; done   # one episode at a time; the results add up under <name>
 bun bench/bench.ts run <name> 1104,1103    # only these episodes
 bun bench/bench.ts score <name>            # score a run again
 bun bench/bench.ts delivered               # score the earlier deliveries
@@ -54,7 +55,18 @@ Graded by the three-vote Gemini judge in `bench.ts`:
 | One script-guided pass, `gemini-4-argon` | 0.87–0.91 | eight runs; thinking LOW 0.901, MEDIUM 0.87–0.91, HIGH 0.908; windows of 45 / 60 / 100 s: 0.886 / 0.897 / 0.908 |
 | One script-guided pass, `gemini-3.8-flash` | 0.85 | LOW 0.852, MEDIUM 0.845 |
 
-Three Claude graders also scored three of these results, blind and in pairs (same rubric, the three systems in a shuffled order for each line):
+## Results of 5 December 2026 (233 lines, same judge)
+
+`gemini-4-hydrogen` in all four roles, three passes, answer keys hidden, one run for each row. The episodes ran one at a time: with all episodes at the same time, the windows of the episodes at the end of the queue got no answer in 150 s and the run stopped.
+
+| Method | Score | Notes |
+|---|---|---|
+| Hydrogen, thinking LOW (the default now) | 0.871 | 188 full, 30 partial, 15 zero; high lines 85% full score; 815 / 88 / 46 high / medium / low of 949; window 32 s median, 78 s longest; 4.55 M input, 0.46 M output, 1.01 M thinking tokens |
+| Hydrogen, thinking MEDIUM | 0.884 | 191 full, 30 partial, 12 zero; high lines 85% full score; 831 / 83 / 35; window 44 s median, 109 s longest; about three times the thinking tokens of LOW |
+
+`compare` of the two runs: 82.8% same, 11.0% detail, 6.2% different. The lowest episodes in both runs are 1103 (0.79, 0.78) and 1104 (0.78, 0.78). `gemini-4-neon` has no run.
+
+Three Claude graders also scored three of the 10 November results, blind and in pairs (same rubric, the three systems in a shuffled order for each line):
 
 | Method | Score | Full / partial / zero |
 |---|---|---|
