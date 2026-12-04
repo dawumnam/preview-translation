@@ -28,17 +28,19 @@ const execFileAsync = promisify(execFile);
 const ROOT = path.resolve(import.meta.dir, "..");
 
 export const MODELS = {
-  // Gemini 4 Argon hears Georgian as well as Gemini 3.8 Flash at HIGH thinking
-  // (0.90 against 0.89 on the blind benchmark) and answers in 8 s instead of
-  // 34 s, with no thinking tokens to pay for.
-  listen: process.env.LISTEN_MODEL || "gemini-4-argon",
+  // All four roles use Gemini 4 Neon since 2026-12-05. Neon has no benchmark
+  // run yet. The benchmark figures in CLAUDE.md and bench/README.md are for the
+  // earlier defaults: Gemini 4 Argon for listening (0.90 on the blind
+  // benchmark, 8 s for each call, no thinking tokens) and Gemini 3.8 Flash for
+  // the three text roles (brief in about 8 s). Argon is deprecated: from
+  // 2026-12-15 the API routes it to Gemini 4 Carbon.
+  listen: process.env.LISTEN_MODEL || "gemini-4-neon",
   // The brief is text work on the script, and listening waits for it.
-  // gemini-3.8-flash writes it in about 8 s; Argon needs 15 to 40 s.
-  // (gemini-3.5-flash is deprecated and is routed to gemini-3.6-flash; it has
-  // the same price and was not faster in repeat runs.)
-  brief: process.env.BRIEF_MODEL || "gemini-3.8-flash",
-  fallback: process.env.FALLBACK_MODEL || "gemini-3.8-flash",
-  judge: process.env.JUDGE_MODEL || "gemini-3.8-flash",
+  brief: process.env.BRIEF_MODEL || "gemini-4-neon",
+  // The fallback is now the same model as listen, so a blocked window gets no
+  // second model. Set FALLBACK_MODEL to another model to get one.
+  fallback: process.env.FALLBACK_MODEL || "gemini-4-neon",
+  judge: process.env.JUDGE_MODEL || "gemini-4-neon",
 };
 
 export interface EpisodeOptions {
