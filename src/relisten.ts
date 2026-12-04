@@ -1,5 +1,8 @@
 // CLI: listen again to chosen lines of an episode that run.ts has processed.
-// It changes nothing. Use it on a " ??" line, or on a line an editor questions.
+// It changes no translation. Use it on a " ??" line, or on a line an editor questions.
+// The readings are kept in <work-dir>/relisten.json: when fix.ts sets one of
+// them as the text of a line, it takes the heard words and the time span of
+// that reading too, so that a long line can be split and the line is billed.
 //
 //   bun src/relisten.ts <work-dir> <marker> [<marker> ...] [--times 3]
 //
@@ -13,6 +16,7 @@ import { extractHwpx } from "./hwpx";
 import { listenPass } from "./listen";
 import { MODELS } from "./pipeline";
 import type { Translation } from "./replace";
+import type { Reading } from "./resplit";
 import { clock, parseScript } from "./script";
 import { DEFAULT_WINDOW, planWindows } from "./windows";
 
@@ -62,6 +66,8 @@ const runs = await Promise.all(
     ),
   ),
 );
+const keptFile = path.join(workDir, "relisten.json");
+const kept: Record<string, Reading[]> = fs.existsSync(keptFile) ? JSON.parse(fs.readFileSync(keptFile, "utf-8")) : {};
 for (const m of wanted) {
   const t = byIndex.get(m);
   const line = lines.find((l) => l.marker?.index === m);
@@ -73,7 +79,11 @@ for (const m of wanted) {
   for (const r of runs) {
     const c = r.candidates.find((x) => x.marker === m);
     if (!c?.heard) console.log(`  ${r.candidates[0]?.pass ?? "listen"}: not heard`);
-    else console.log(`  ${c.pass} [${clock(c.start)}–${clock(c.end)}]: ${c.ko}\n      heard: ${c.source}`);
+    else {
+      console.log(`  ${c.pass} [${clock(c.start)}–${clock(c.end)}]: ${c.ko}\n      heard: ${c.source}`);
+      (kept[m] ??= []).push({ ko: c.ko, source: c.source, start: c.start, end: c.end });
+    }
   }
 }
+fs.writeFileSync(keptFile, JSON.stringify(kept, null, 1));
 if (!hadAudio) fs.rmSync(pcm, { force: true });

@@ -1,7 +1,10 @@
 // CLI: translate the requested @@ lines of one or more scripts.
 //
-//   bun src/run.ts <script.hwp|.hwpx> <video.mp4|.mp3> [<script2> <video2> ...] [--select "<words>"] [--fresh] [--keep-audio]
+//   bun src/run.ts <script.hwp|.hwpx> <video.mp4|.mp3> [<script2> <video2> ...] [--select "<words>"] [--fresh] [--keep-audio] [--no-split]
 //   bun src/run.ts <script> [<script2> ...] --list [--select "<words>"]
+//
+// A line with speech of 30 s or more is cut into parts of about 10 s, each on
+// its own line with its own TC (split.ts). --no-split leaves such lines whole.
 //
 // --select says in plain words which text style marks the requested lines:
 // "bold" (the default), "bold underline color", "bold underline blue" ...
@@ -15,10 +18,11 @@ import fs from "fs";
 import path from "path";
 import { usageReport } from "./llm";
 import { listSelection, runEpisode, type EpisodeReport } from "./pipeline";
+import { splitSummary } from "./split";
 import { DEFAULT_SELECT, formatStyleReport, parseSelect, ruleText, takeSelectArg } from "./select";
 
 const USAGE =
-  'Usage: bun src/run.ts <script.hwp|.hwpx> <video> [<script2> <video2> ...] [--select "<words>"] [--fresh] [--keep-audio]\n' +
+  'Usage: bun src/run.ts <script.hwp|.hwpx> <video> [<script2> <video2> ...] [--select "<words>"] [--fresh] [--keep-audio] [--no-split]\n' +
   '       bun src/run.ts <script> [<script2> ...] --list [--select "<words>"]';
 const args = process.argv.slice(2);
 let select = DEFAULT_SELECT;
@@ -30,7 +34,7 @@ try {
 }
 const flags = new Set(args.filter((a) => a.startsWith("--")));
 const files = args.filter((a) => !a.startsWith("--"));
-const unknown = [...flags].filter((f) => !["--fresh", "--keep-audio", "--list"].includes(f));
+const unknown = [...flags].filter((f) => !["--fresh", "--keep-audio", "--list", "--no-split"].includes(f));
 if (unknown.length) {
   console.error(`Unknown option: ${unknown.join(" ")}\n${USAGE}`);
   process.exit(1);
@@ -86,7 +90,7 @@ const t0 = performance.now();
 const results = await Promise.all(
   pairs.map(async (p) => {
     try {
-      return await runEpisode({ ...p, select, fresh: flags.has("--fresh"), keepAudio: flags.has("--keep-audio") });
+      return await runEpisode({ ...p, select, fresh: flags.has("--fresh"), keepAudio: flags.has("--keep-audio"), split: !flags.has("--no-split") });
     } catch (e: any) {
       console.error(`[${path.basename(p.script)}] FAILED: ${e?.message ?? e}`);
       return null;
@@ -121,7 +125,7 @@ function print(r: EpisodeReport) {
   for (const line of formatStyleReport(r.styles)) console.log(`  ${line}`);
   console.log(
     `  time ${s.total} s: decode ${s.decode}, brief ${s.brief}, all ${r.windows.join("+")} windows heard after ${s.listen}, ` +
-      `all lines decided after ${s.decided}, apply+verify ${s["apply+verify"]}`,
+      `all lines decided after ${s.decided}${s.split === undefined ? "" : `, split ${s.split}`}, apply+verify ${s["apply+verify"]}`,
   );
   console.log(`  confidence high/medium/low: ${r.confidence.high}/${r.confidence.medium}/${r.confidence.low} (low lines carry " ??")`);
   for (const f of r.flagged) console.log(`    ?? #${f.marker} ${f.tc} ${f.speaker}: ${f.text.slice(0, 60)} — ${f.reason}`);
@@ -129,6 +133,7 @@ function print(r: EpisodeReport) {
     `  billable ${mmss(r.billableSec)} (${r.billableSec} s)` +
       `${r.billableLowSec ? `, of which ${r.billableLowSec} s come from ?? lines alone` : ""}`,
   );
+  if (r.split) console.log(`  long lines: ${splitSummary(r.split)}`);
   for (const p of r.problems) console.log(`  NOTE: ${p}`);
   console.log(`  verify: ${r.verify}${r.verify === "OK" ? "" : `\n${r.verifyOutput}`}`);
   console.log(`  output: ${r.verify === "OK" ? r.output : "(not written: verify failed)"}`);

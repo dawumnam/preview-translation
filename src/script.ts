@@ -7,7 +7,7 @@
 // and each marker placed on its line. A marker's speech lies between the TC
 // lines around it (96% within 3 s on eight Georgia episodes), so the timeline
 // says where to listen.
-import { parseMarkers, parseTimestamp, type Marker } from "./parser";
+import { hasMarker, MARKER_SRC, parseMarkers, parseTimestamp, tText, type Marker } from "./parser";
 
 export interface ScriptLine {
   /** Position in the timeline (document order). */
@@ -71,12 +71,12 @@ export function parseScript(xml: string, selectedIds: Set<string>): { lines: Scr
 
   for (const para of paragraphs) {
     // Count this paragraph's markers the way parseMarkers does: one for each
-    // <hp:t> with "@@" inside a run in a requested style.
+    // <hp:t> with a marker inside a run in a requested style.
     let wanted = 0;
     let plain = 0;
     for (const [, id, content] of para.matchAll(/<hp:run\s+charPrIDRef="(\d+)">(.*?)<\/hp:run>/gs)) {
       for (const [, t] of content.matchAll(/<hp:t>(.*?)<\/hp:t>/gs)) {
-        if (!t.replace(/<[^>]+>/g, "").includes("@@")) continue;
+        if (!hasMarker(tText(t))) continue;
         if (selectedIds.has(id)) wanted++;
         else plain++;
       }
@@ -127,7 +127,7 @@ export function parseScript(xml: string, selectedIds: Set<string>): { lines: Scr
         });
       }
     } else if (plain > 0) {
-      lines.push({ ...base, no: lines.length, speaker, text: text.replace(/@@(\([^)]*\))?/, "").trim(), kind: "unrequested" });
+      lines.push({ ...base, no: lines.length, speaker, text: text.replace(new RegExp(MARKER_SRC), "").trim(), kind: "unrequested" });
     } else {
       lines.push({ ...base, no: lines.length, speaker, text, kind: speaker ? "dialogue" : "shot" });
     }

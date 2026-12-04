@@ -5,6 +5,7 @@
 //   write the episode brief               (brief.ts)        ┘
 //   listen: three passes, all windows at once        (listen.ts)
 //   decide each line by the agreement of the passes  (reconcile.ts)
+//   cut the long lines into parts with their own TCs (split.ts)
 //   write translations.json, apply, verify
 //
 // Nothing here waits for a person or for an agent. The slowest single model
@@ -22,25 +23,26 @@ import { decide, type Decision } from "./reconcile";
 import { replaceMarkers, type Translation } from "./replace";
 import { clock, parseScript, type ScriptLine } from "./script";
 import { DEFAULT_SELECT, formatStyleReport, parseSelect, ruleText, styleReport, type StyleReport } from "./select";
+import { splitLongLines, type SplitReport } from "./split";
 import { DEFAULT_WINDOW, planWindows, type ListenWindow } from "./windows";
 
 const execFileAsync = promisify(execFile);
 const ROOT = path.resolve(import.meta.dir, "..");
 
 export const MODELS = {
-  // All four roles use Gemini 4 Neon since 2026-12-05. Neon has no benchmark
-  // run yet. The benchmark figures in CLAUDE.md and bench/README.md are for the
-  // earlier defaults: Gemini 4 Argon for listening (0.90 on the blind
-  // benchmark, 8 s for each call, no thinking tokens) and Gemini 3.8 Flash for
-  // the three text roles (brief in about 8 s). Argon is deprecated: from
-  // 2026-12-15 the API routes it to Gemini 4 Carbon.
-  listen: process.env.LISTEN_MODEL || "gemini-4-neon",
+  // All four roles use Gemini 4 Hydrogen since 2026-12-05, and the listening
+  // passes think at LOW. On the benchmark (233 lines, 5 December 2026) Hydrogen
+  // scored 0.871 at LOW and 0.884 at MEDIUM; LOW costs about half of MEDIUM.
+  // The earlier reference is 0.908 for Gemini 4 Argon, which is deprecated: from
+  // 2026-12-15 the API routes it to Gemini 4 Carbon. Gemini 4 Neon was the
+  // default for some hours on 2026-12-05 and has no benchmark run.
+  listen: process.env.LISTEN_MODEL || "gemini-4-hydrogen",
   // The brief is text work on the script, and listening waits for it.
-  brief: process.env.BRIEF_MODEL || "gemini-4-neon",
-  // The fallback is now the same model as listen, so a blocked window gets no
+  brief: process.env.BRIEF_MODEL || "gemini-4-hydrogen",
+  // The fallback is the same model as listen, so a blocked window gets no
   // second model. Set FALLBACK_MODEL to another model to get one.
-  fallback: process.env.FALLBACK_MODEL || "gemini-4-neon",
-  judge: process.env.JUDGE_MODEL || "gemini-4-neon",
+  fallback: process.env.FALLBACK_MODEL || "gemini-4-hydrogen",
+  judge: process.env.JUDGE_MODEL || "gemini-4-hydrogen",
 };
 
 export interface EpisodeOptions {
@@ -56,6 +58,8 @@ export interface EpisodeOptions {
   fresh?: boolean;
   /** Keep the decoded audio after the run. */
   keepAudio?: boolean;
+  /** false: do not cut long lines into parts with their own TCs (split.ts). */
+  split?: boolean;
   /** Tests only: script lines whose Korean text is hidden from the model. */
   mask?: (lines: ScriptLine[]) => Set<number>;
   log?: (msg: string) => void;
@@ -75,6 +79,8 @@ export interface EpisodeReport {
   flagged: { marker: number; speaker: string; tc: string; reason: string; text: string }[];
   billableSec: number;
   billableLowSec: number;
+  /** The long lines and what split.ts did with them. null when the step did not run. */
+  split: SplitReport | null;
   seconds: Record<string, number>;
   verify: "OK" | "FAILED";
   verifyOutput: string;
@@ -109,7 +115,7 @@ function freeWorkDir(scriptPath: string, id: string): string {
 
 // The model's text goes into the document verbatim, so it must be plain text:
 // replace.ts escapes on insert, and editors do not want " / " joins.
-function cleanText(text: string): string {
+export function cleanText(text: string): string {
   return text
     .replace(/&lt;/g, "<")
     .replace(/&gt;/g, ">")
@@ -121,7 +127,8 @@ function cleanText(text: string): string {
     .trim();
 }
 
-function unionSeconds(spans: [number, number][]): number {
+/** Seconds covered by the spans, counted once where they overlap. */
+export function unionSeconds(spans: [number, number][]): number {
   const s = spans.filter(([a, b]) => b > a).sort((x, y) => x[0] - y[0]);
   let total = 0;
   let cur: [number, number] | null = null;
@@ -252,8 +259,13 @@ export async function runEpisode(o: EpisodeOptions): Promise<EpisodeReport> {
     { name: "C", windows: planWindows(lines, { ...base, pre: 10, post: 12, maxLen: 80 }, undefined, undefined, "c") },
   ];
   // More thinking did not make the model hear better (Argon low/medium/high:
-  // 0.90/0.89/0.91 on the benchmark), and HIGH takes twice the time.
-  const passConfig: PassConfig = { name: "", model: MODELS.listen, thinkingLevel: "MEDIUM", fallbackModel: MODELS.fallback };
+  // 0.90/0.89/0.91 on the benchmark; Hydrogen low/medium: 0.871/0.884, inside
+  // the noise of one run), and thinking tokens are most of the cost: Hydrogen
+  // at MEDIUM used three times the thinking tokens of LOW.
+  // LISTEN_THINKING sets another level (LOW, MEDIUM, HIGH). The default is LOW.
+  const level = (process.env.LISTEN_THINKING || "LOW").toUpperCase();
+  if (!["LOW", "MEDIUM", "HIGH"].includes(level)) throw new Error(`LISTEN_THINKING must be LOW, MEDIUM or HIGH. It is "${level}".`);
+  const passConfig: PassConfig = { name: "", model: MODELS.listen, thinkingLevel: level as PassConfig["thinkingLevel"], fallbackModel: MODELS.fallback };
 
   let done = 0;
   const totalWindows = plans.reduce((n, p) => n + p.windows.length, 0);
@@ -367,6 +379,24 @@ export async function runEpisode(o: EpisodeOptions): Promise<EpisodeReport> {
       confidence: d.confidence,
     };
   });
+  // --- Long lines: parts with their own TCs. The text does not change, so a
+  // failure here (no uv, no model) leaves the lines whole and the run goes on.
+  let split: SplitReport | null = null;
+  if (o.split !== false) {
+    await timed("split", async () => {
+      try {
+        const sources = new Map<number, string>();
+        for (const m of markers) {
+          const pick = decisions.get(m.index)!.pick;
+          if (pick?.source) sources.set(m.index, pick.source);
+        }
+        split = await splitLongLines({ translations, sources, lines, pcm, workDir, model: MODELS.judge, fresh: o.fresh, log });
+      } catch (e: any) {
+        for (const t of translations) delete t.parts;
+        problems.push(`the long lines were not split: ${e?.message ?? e}`);
+      }
+    });
+  }
   save("translations.json", translations);
   save(
     "evidence.json",
@@ -414,6 +444,7 @@ export async function runEpisode(o: EpisodeOptions): Promise<EpisodeReport> {
     // share that comes from " ??" lines alone is reported apart.
     billableSec: unionSeconds(spans(() => true)),
     billableLowSec: Math.round((unionSeconds(spans(() => true)) - unionSeconds(spans((t) => t.confidence !== "low"))) * 10) / 10,
+    split,
     seconds, verify, verifyOutput, problems,
   };
   save("report.json", report);

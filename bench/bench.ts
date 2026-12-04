@@ -166,7 +166,8 @@ async function run(name: string, only?: string[]) {
       const script = path.join(dir, `${e.id}.hwpx`);
       fs.copyFileSync(e.script, script);
       const hide = new Set(bench.filter((b) => b.ep === e.id).map((b) => b.keyLine));
-      return runEpisode({ script, media: e.media, fresh: true, mask: () => hide });
+      // The benchmark scores the text. The split of long lines does not change the text.
+      return runEpisode({ script, media: e.media, fresh: true, mask: () => hide, split: false });
     }),
   );
   for (const r of reports) {

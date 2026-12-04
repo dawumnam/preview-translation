@@ -25,7 +25,35 @@ export const LANG_NAME: Record<string, string> = {
   오: "독일어",
   베: "베트남어",
   조: "조지아어",
+  이: "이탈리아어",
 };
+
+// A marker is "@@" or one "@". The language code follows it in brackets: "@@(이)".
+// After one "@" the code can also be bare: "@이" (script 1124 of the Italy shoot).
+// One "@" between ASCII letters or digits (an e-mail address) is not a marker.
+const BARE_CODE = `(?:${Object.keys(LANG_NAME).join("|")})(?![가-힣])`;
+/** The marker as regex source with no capture group, for use inside other patterns. */
+export const MARKER_SRC = `(?:@@(?:\\([^)]+\\))?|(?<![A-Za-z0-9@])@(?![A-Za-z0-9@])(?:\\([^)]+\\)|${BARE_CODE})?)`;
+const MARKER_RE = new RegExp(MARKER_SRC);
+
+/** The text of one <hp:t>: a tab character for each tab element, no other tags. */
+export function tText(t: string): string {
+  return t.replace(/<hp:tab[^/]*\/>/g, "\t").replace(/<[^>]+>/g, "");
+}
+
+/** True when the text has a marker. Give it text with no tags (see tText). */
+export function hasMarker(text: string): boolean {
+  return MARKER_RE.test(text);
+}
+
+/** The first marker of the text: its position, its language code and the text after it. */
+export function findMarker(text: string): { at: number; mark: string; language: string; rest: string } | null {
+  const m = MARKER_RE.exec(text);
+  if (!m) return null;
+  const mark = m[0];
+  const code = /\(([^)]+)\)$/.exec(mark)?.[1] ?? mark.replace(/^@+/, "");
+  return { at: m.index, mark, language: code || "영", rest: text.slice(m.index + mark.length) };
+}
 
 export function parseTimestamp(ts: string): number {
   ts = ts.trim();
@@ -135,7 +163,7 @@ export function parseMarkers(xml: string, selectedIds?: Set<string>): {
           cleanSegments[1] &&
           /[\uac00-\ud7a3]/.test(cleanSegments[1])
         ) {
-          if (!cleanSegments[1].startsWith("@@")) {
+          if (findMarker(cleanSegments[1])?.at !== 0) {
             currentChar = cleanSegments[1];
           } else if (
             cleanSegments[0] &&
@@ -146,15 +174,15 @@ export function parseMarkers(xml: string, selectedIds?: Set<string>): {
           }
         }
 
-        // Marker check: @@ with optional (lang)
-        if (fullClean.includes("@@")) {
+        // Marker check: @@ or @, with optional language code
+        const markerMatch = findMarker(fullClean);
+        if (markerMatch) {
           paraHasMarker = true;
 
           if (markerStyleIds.has(charPrId)) {
-            const markerMatch = fullClean.match(/@@(?:\(([^)]+)\))?(.*)/);
-            if (markerMatch) {
-              const language = markerMatch[1] || "영";
-              const suffix = markerMatch[2].trim();
+            {
+              const language = markerMatch.language;
+              const suffix = markerMatch.rest.trim();
 
               let endTimestamp: number | undefined;
               let hint: string | undefined;
