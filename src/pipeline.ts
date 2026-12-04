@@ -5,6 +5,7 @@
 //   write the episode brief               (brief.ts)        ┘
 //   listen: three passes, all windows at once        (listen.ts)
 //   decide each line by the agreement of the passes  (reconcile.ts)
+//   cut the long lines into parts with their own TCs (split.ts)
 //   write translations.json, apply, verify
 //
 // Nothing here waits for a person or for an agent. The slowest single model
@@ -22,6 +23,7 @@ import { decide, type Decision } from "./reconcile";
 import { replaceMarkers, type Translation } from "./replace";
 import { clock, parseScript, type ScriptLine } from "./script";
 import { DEFAULT_SELECT, formatStyleReport, parseSelect, ruleText, styleReport, type StyleReport } from "./select";
+import { splitLongLines, type SplitReport } from "./split";
 import { DEFAULT_WINDOW, planWindows, type ListenWindow } from "./windows";
 
 const execFileAsync = promisify(execFile);
@@ -56,6 +58,8 @@ export interface EpisodeOptions {
   fresh?: boolean;
   /** Keep the decoded audio after the run. */
   keepAudio?: boolean;
+  /** false: do not cut long lines into parts with their own TCs (split.ts). */
+  split?: boolean;
   /** Tests only: script lines whose Korean text is hidden from the model. */
   mask?: (lines: ScriptLine[]) => Set<number>;
   log?: (msg: string) => void;
@@ -75,6 +79,8 @@ export interface EpisodeReport {
   flagged: { marker: number; speaker: string; tc: string; reason: string; text: string }[];
   billableSec: number;
   billableLowSec: number;
+  /** The long lines and what split.ts did with them. null when the step did not run. */
+  split: SplitReport | null;
   seconds: Record<string, number>;
   verify: "OK" | "FAILED";
   verifyOutput: string;
@@ -109,7 +115,7 @@ function freeWorkDir(scriptPath: string, id: string): string {
 
 // The model's text goes into the document verbatim, so it must be plain text:
 // replace.ts escapes on insert, and editors do not want " / " joins.
-function cleanText(text: string): string {
+export function cleanText(text: string): string {
   return text
     .replace(/&lt;/g, "<")
     .replace(/&gt;/g, ">")
@@ -121,7 +127,8 @@ function cleanText(text: string): string {
     .trim();
 }
 
-function unionSeconds(spans: [number, number][]): number {
+/** Seconds covered by the spans, counted once where they overlap. */
+export function unionSeconds(spans: [number, number][]): number {
   const s = spans.filter(([a, b]) => b > a).sort((x, y) => x[0] - y[0]);
   let total = 0;
   let cur: [number, number] | null = null;
@@ -372,6 +379,24 @@ export async function runEpisode(o: EpisodeOptions): Promise<EpisodeReport> {
       confidence: d.confidence,
     };
   });
+  // --- Long lines: parts with their own TCs. The text does not change, so a
+  // failure here (no uv, no model) leaves the lines whole and the run goes on.
+  let split: SplitReport | null = null;
+  if (o.split !== false) {
+    await timed("split", async () => {
+      try {
+        const sources = new Map<number, string>();
+        for (const m of markers) {
+          const pick = decisions.get(m.index)!.pick;
+          if (pick?.source) sources.set(m.index, pick.source);
+        }
+        split = await splitLongLines({ translations, sources, lines, pcm, workDir, model: MODELS.judge, fresh: o.fresh, log });
+      } catch (e: any) {
+        for (const t of translations) delete t.parts;
+        problems.push(`the long lines were not split: ${e?.message ?? e}`);
+      }
+    });
+  }
   save("translations.json", translations);
   save(
     "evidence.json",
@@ -419,6 +444,7 @@ export async function runEpisode(o: EpisodeOptions): Promise<EpisodeReport> {
     // share that comes from " ??" lines alone is reported apart.
     billableSec: unionSeconds(spans(() => true)),
     billableLowSec: Math.round((unionSeconds(spans(() => true)) - unionSeconds(spans((t) => t.confidence !== "low"))) * 10) / 10,
+    split,
     seconds, verify, verifyOutput, problems,
   };
   save("report.json", report);

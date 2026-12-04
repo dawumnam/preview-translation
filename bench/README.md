@@ -43,6 +43,8 @@ bun bench/bench.ts compare <a> <b>         # same / detail / different for each 
 
 A full run of the eight episodes costs about 13 USD at the November 2026 price of `gemini-4-argon` and takes about 5 minutes. Mind the spending cap of the Google project: a day of benchmark runs (about 120 to 130 USD) used it up on 10 November 2026.
 
+The benchmark runs with the split of long lines off (`split: false` in `bench.ts`): the split adds lines with TCs and does not change the text that is scored.
+
 ## Reference results (10 November 2026, 233 lines)
 
 Graded by the three-vote Gemini judge in `bench.ts`:
@@ -57,7 +59,7 @@ Graded by the three-vote Gemini judge in `bench.ts`:
 
 ## Results of 5 December 2026 (233 lines, same judge)
 
-`gemini-4-hydrogen` in all four roles, three passes, answer keys hidden, one run for each row. The episodes ran one at a time: with all episodes at the same time, the windows of the episodes at the end of the queue got no answer in 150 s and the run stopped.
+`gemini-4-hydrogen` in all four roles, three passes, answer keys hidden, one run for each row. The episodes ran one at a time: with all episodes at the same time, the windows of the episodes at the end of the queue got no answer in 150 s and the run stopped. That was a fault of the call wrapper (copies of slow calls went above the call limit, and the wait for a call slot counted in the 150 s). It was corrected after these runs: four episodes in one command (1022, 1024, 1028, 1104; 560 windows, LOW) then ran in 166 s with no failed window and scored 0.875 on their 140 lines, against 0.879 for the same four episodes in the LOW run below.
 
 | Method | Score | Notes |
 |---|---|---|

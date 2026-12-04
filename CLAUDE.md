@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this does
 
-Translator for Korean variety show production scripts. The input is a script (`.hwp` or `.hwpx`) and the video of the same day. The script has `@@(조)` / `@@(영)` / `@@(베)` markers where a person speaks a foreign language. The output is `<script name>_translated.hwpx`: the same document with the Korean translation written after each requested marker.
+Translator for Korean variety show production scripts. The input is a script (`.hwp` or `.hwpx`) and the video of the same day. The script has `@@(조)` / `@@(영)` / `@@(베)` markers where a person speaks a foreign language. The output is `<script name>_translated.hwpx`: the same document with the Korean translation written after each requested marker. A line with speech of 30 s or more is cut into parts of about 10 s, each on its own line with its own TC (see "TCs and long lines").
 
 **Only the requested `@@` markers are translated.** The scriptwriter marks a requested line with a text style: bold, and in nearly all lines also underline and blue. A marker counts when the character style of its run (`charPrIDRef` → `header.xml`) matches the selection rule. The default rule is `bold`; `--select` gives another rule in plain words (see "Which lines are translated"). All other `@@` lines are left untouched; scripts carry many of them (0929: 139 requested, 186 not). The run prints the counts for each style before it listens.
 
@@ -17,7 +17,7 @@ bun src/run.ts "<script>.hwp" --list                          # only show which 
 bun src/run.ts "<script>.hwp" <video>.mp4 --select "bold underline color"   # another rule for the requested lines
 ```
 
-Run it from the project root (bun reads `GEMINI_API_KEY` from `.env` there). It needs `ffmpeg`, and for `.hwp` input the Homebrew OpenJDK (`brew install openjdk`; the first run builds `tools/hwp2hwpx`).
+Run it from the project root (bun reads `GEMINI_API_KEY` from `.env` there). It needs `ffmpeg`, and for `.hwp` input the Homebrew OpenJDK (`brew install openjdk`; the first run builds `tools/hwp2hwpx`). The split of long lines needs `uv` (`brew install uv`); the first run builds the Python environment in `tools/align/.venv` and downloads a 1.2 GB model into the Hugging Face cache. Without `uv` the run still delivers, with the long lines whole and a note.
 
 The command does all the steps. There is no orchestration to do, no agent to start and no file to copy:
 
@@ -27,8 +27,9 @@ The command does all the steps. There is no orchestration to do, no agent to sta
 - `--select "<words>"` sets which text style marks the requested lines (default `bold`). `--list` prints the selection and stops.
 - `--fresh` ignores saved listening passes. Without it, a second run with the same script and video uses the passes in the work directory again.
 - `--keep-audio` keeps the decoded audio (`audio.pcm`, about 115 MB for each hour).
+- `--no-split` leaves the long lines whole (no added line, no aligner).
 
-Tell the user the confidence counts, the ` ??` lines, the billable figure and the doubtful lines of the selection, if there are some. If the user asks for a check of the output, see "After the run".
+Tell the user the confidence counts, the ` ??` lines, the billable figure, how many long lines were split (and which were not, with the reason) and the doubtful lines of the selection, if there are some. If the user asks for a check of the output, see "After the run".
 
 ## Which lines are translated
 
@@ -73,6 +74,9 @@ script ──► episode brief (8 s) ──────┤
              two agree ───────► medium
              no two agree ────► low, marked " ??"
                                      ▼
+        for each line with speech of 30 s or more: cut it into parts
+        of about 10 s; a local aligner gives the TC of each part
+                                     ▼
         translations.json ─► apply ─► verify ─► <name>_translated.hwpx
 ```
 
@@ -83,15 +87,21 @@ script ──► episode brief (8 s) ──────┤
 5. **Brief (`brief.ts`).** One text call on the full script (`gemini-4-hydrogen` since 5 December 2026, 7 to 15 s in the benchmark runs; `gemini-3.8-flash` took about 8 s): who each speaker label is, and how the scriptwriter spells names and local words (`끌라비 (ტყლაპი)`). Each window gets these notes. Without them each window spells names in its own way; that was the most frequent fix in review. Scripts spell one word in several ways (1025: 끌라비 four times, 클라피 and 틀라비 once each). The model groups the spellings and the count in the script picks the one to use, so the output has one spelling for each name.
 6. **Listen (`listen.ts`, `prompt.ts`).** The model gets the audio window and the script lines for the same stretch, each with its time in the clip. Requested markers are `▶N`; unrequested `@@` lines and the Korean lines are shown as they are. For each `▶N` the model returns the words it heard in the original language, the Korean translation, and the start and end time. It must not copy the coordinator's Korean line and must not fill a line from context alone (`heard: false`).
 7. **Decide (`reconcile.ts`).** For each line, every pair of the three readings is compared: close text is "same" with no call; other pairs go to a text model (same / detail / different). The reading with the most support wins; among equals the one of middle length is taken. Two neighbours whose times are in the wrong order are both flagged. Markers that share a window form a group, and a group is decided as soon as its own windows have answered.
-8. **Write.** `translations.json` has the same shape as before. `apply` and `verify.ts` are the same code as before.
+8. **Split long lines (`split.ts`, `tools/align`).** A line with speech of 30 s or more gets parts of about 10 s (none under 5 s), cut at sentence ends. Three steps:
+   - *Pair.* A text model (`JUDGE_MODEL`) cuts the heard words and the Korean text into pieces that belong together, sentence by sentence. Code (`cutText()`) checks that the pieces of each text, joined, are that text letter for letter, and that no cut is inside a Korean word. It then takes the pieces from the original text, so the model cannot change a word. An answer that fails the check is asked again, up to three times.
+   - *Align.* A forced aligner finds each heard word in the audio: the MMS-300M aligner, a local model on the CPU with fixed versions (`tools/align`, run through `uv`). It runs two times, on the speech with a margin of 2 s and of 8 s. The start of a piece is a possible cut only when the two runs agree within 0.5 s.
+   - *Cut.* Code picks the cuts that give parts nearest to 10 s. A new TC must lie after the TC above the line and not after the next TC of the script.
+
+   The pieces and the times are saved in `<work-dir>/split.json`, so a second run gives the same split with no call. A line that was cut by the first version (an entry with no pieces: the five Italy episodes) keeps its parts; `resplit.ts --fresh` cuts it again. The parts go into `translations.json` as `parts` (`{ text }` for the first, `{ tc, text }` for the others); joined with a space they are `translation`. A line with no cut that passes the check stays whole: the result is a longer line, not a doubtful TC.
+9. **Write.** `translations.json` has the same shape as before, with `parts` on a split line. `replace.ts` writes the first part on the writer's line and one new paragraph for each other part.
 
 Every model call goes through `llm.ts`:
 
 - JSON with a schema. A truncated answer (`finishReason` not `STOP`) is not accepted.
-- **Copies of slow calls.** When a call has no answer after 20 s, an identical copy starts, and a third at 40 s. The first answer wins. How long a call takes does not follow its size (a window with one short line took 52 s when the median was 20 s), so a copy is a new draw. In a busy hour this cut the wait for the last window from 81 s to 50 s.
+- **Copies of slow calls.** When a call is slow, an identical copy starts, and later a third. The first answer wins. How long a call takes does not follow its size (a window with one short line took 52 s when the median was 20 s), so a copy is a new draw. In a busy hour this cut the wait for the last window from 81 s to 50 s. A copy starts only when three things are true: the call has had no answer for 20 s (40 s for the third); the call is slow for its model, which is 1.5 times the median time of the answered calls (2.5 times for the third), and the median counts only when half of the calls have answered; and a call slot is free with no new call in the queue. So copies use spare capacity, and the calls in flight stay at or below the limit. Before 5 December 2026 a copy started after 20 s and 40 s with no other condition. With a model that needs 30 s for a window, nearly every call got two copies, 128 slots became about 380 calls, and the service slowed down for all of them.
 - Retries with backoff on 429 and 5xx. A blocked window (`promptFeedback.blockReason`) is not sent again as it is: it is moved by a few seconds, and then it goes to the fallback model.
-- **A time limit of 150 s for each window**, all tries together. After that the window counts as failed in that pass, and the other two passes decide its lines.
-- Two limits on calls in flight: 128 audio calls (`LLM_CONCURRENCY`) and 32 text calls. The text calls are apart so that a decision does not wait behind hundreds of windows.
+- **A time limit of 150 s for each window**, all tries together. The time that a window waits for a call slot does not count. After that the window counts as failed in that pass, and the other two passes decide its lines.
+- Two limits on calls in flight: 128 audio calls (`LLM_CONCURRENCY`) and 32 text calls. Copies of slow calls count in these limits. The text calls are apart so that a decision does not wait behind hundreds of windows.
 - When the API refuses the project or the key as a whole (spending cap, bad key), all later calls fail at once, and the run stops with that message.
 
 ## Why it is built this way
@@ -116,6 +126,12 @@ Each choice below was measured on the eight Georgia episodes of October and Nove
 | Should the model list all turns of the window before it fills the lines? | No. It placed every line of 0902 on the same audio as without the list, and the listening took twice as long. |
 | Does video help to tell the locals apart? | Not at 2 frames per second and low resolution: the speaker assignment did not become more stable. Not used. |
 | Which model for the brief? | `gemini-3.8-flash`: 8 to 9 s in two runs (16 s in one earlier run), and a glossary with the names in the local script. `gemini-4-argon` took 15 to 38 s. `gemini-3.5-flash` took 6 to 10 s, but it is deprecated and the API routes it to `gemini-3.6-flash`; the price is the same, and its glossary was a little shorter. The brief costs about 1 cent. |
+| Where does the TC of a cut come from? (5 December 2026) | From a forced aligner, not from the listening model: the times of a listening model are text that it wrote, and they change from run to run. Three aligners were tried on the 87 lines of 20 s or more in five Italy episodes; each gave the same output in two runs. Any two of them differ by more than 1 s on 8 to 17% of the sentence starts, so one run of one aligner is not enough. |
+| Which aligner? | MMS-300M (`MahmoudAshraf/mms-300m-1130-forced-aligner`; the publisher says 1,130 languages; the text is romanized, so any script works). It is the only one of the three that worked on Georgian: the Whisper-based aligner (`stable-ts`, `large-v3-turbo` and `large-v3`) put most words at the end of the clip in 19 of 20 Georgian lines, and Qwen3-ForcedAligner knows 11 languages (no Georgian, no Vietnamese) and was the weakest on Italian. The MMS licence is CC-BY-NC 4.0: not for commercial use. |
+| How is one aligner checked? | It runs on two clips of the same speech (margins of 2 s and 8 s). Where the two runs agree within 0.5 s (90% of the sentence starts, in Italian and in Georgian), another aligner confirmed 97% of the times in Italian; where they do not agree, 69%. An independent listen (Hydrogen hears 7 s from the cut and must start with the words of the new part) confirmed 76 of 80 Georgian cuts that passed the check and 14 of 19 that did not. |
+| How long is a part? | About 10 s, none under 5 s, for lines of 30 s or more. The writers' own TC steps in the five Italy scripts have a median of 19 s, and a quarter are 11 s or less; 10 s is one or two Korean sentences. 49 of 772 lines (6%) are 30 s or more. |
+| Who finds the sentence ends? | The text model, not a rule on characters. No rule works for every language: Thai and Lao write no sentence marks, and Hindi, Urdu, Armenian, Amharic, Khmer and Burmese have marks of their own. The first version of 5 December 2026 cut at `.`, `?`, `!` and `…` and let the model pair the numbered sentences; it found one sentence in a Thai text of four. The built-in `Intl.Segmenter` knows the marks of the other scripts, but it does not cut Thai, Lao or Tibetan. With the model, a Thai sample of 8 sentences and a Hindi sample of 6 were cut right (text only; no audio in these languages was tested). |
+| Can the script's language code be used for the aligner? | No. Script 1124 marks Italian lines with a bare `@`, which counts as 영. The pairing call returns the language of the heard words (ISO 639-3), and the aligner gets that. |
 | Does the priority service tier make calls faster? | No. `serviceTier: "priority"` is accepted, but the median was not lower (29.5 s against 15.1 s on 12 windows in a busy hour). Not used. |
 | Which model after Argon? (5 December 2026, three passes, 233 lines) | `gemini-4-hydrogen` in all four roles: 0.871 with LOW thinking, 0.884 with MEDIUM. The difference is inside the noise of one run, and the two runs agree line by line as much as two runs of the same code (6.2% of 949 lines different). Both are below the Argon reference (0.908). On the six episodes with a token count for both runs, LOW used 0.84 M thinking tokens and MEDIUM 2.72 M, so LOW costs about half (an estimate of 18 USD against 34 USD for the eight episodes at 1.50 / 7.50 USD for each million tokens; the prices are from third-party sites). `gemini-4-neon` has no benchmark run; on five Italy episodes it used about 0.05 USD for each line at MEDIUM (3 / 15 USD for each million tokens). |
 
@@ -134,21 +150,36 @@ On the eight Georgia episodes: 86% high, 9.5% medium, 4.2% low (40 of 949 lines;
 
 ## After the run
 
-- **To look at a line again:** `bun src/relisten.ts <work-dir> <marker> [<marker> ...] [--times 3]`. It listens to those lines again, with the neighbours' translations shown to the model as fixed points, and prints each reading next to the current text. It changes nothing.
+- **To look at a line again:** `bun src/relisten.ts <work-dir> <marker> [<marker> ...] [--times 3]`. It listens to those lines again, with the neighbours' translations shown to the model as fixed points, and prints each reading next to the current text. It changes no translation. It keeps the readings (Korean text, heard words, time span) in `<work-dir>/relisten.json` for `fix.ts`.
 - **To change a line:** `bun src/fix.ts <work-dir> <marker> "<new Korean text>"`. It updates `translations.json`, applies, verifies and writes the delivered file again. The line becomes `high` (no ` ??`) unless you add `--confidence low`.
+  - **Give the text of a reading exactly as it was printed.** When the new text is one of the readings of the line (a pass in `evidence.json`, or a reading of `relisten.ts`), the line also takes the heard words and the time span of that reading. A line that no pass heard then gets its billable span (`speech_duration.json` is updated), and a line with speech of 30 s or more is split again in the same command.
+  - For a text that you type by hand, add `--source "<heard words in the original language>"` when the line is long. With no heard words a long line stays one line, and `fix.ts` says so. This happened to 1124 TC 14131 on 5 December 2026: no pass heard the line, its text was set by hand, and it stayed whole until the heard words were given.
+- **To change one part of a split line:** `bun src/fix.ts <work-dir> <marker>.<part> "<new Korean text>"` (`64.1` is the writer's line of marker 64, `64.2` the first added line). The cuts and their TCs stay, also when `resplit.ts` runs later.
+- **To split the long lines of an episode again, with no listening:** `bun src/resplit.ts <work-dir>` (`--fresh` ignores `split.json`). It decodes the audio, runs the split, applies, verifies and writes the delivered file. The heard words of a line come from `evidence.json`, or from the line itself when `fix.ts` saved them (`source` in `translations.json`).
 - `<work-dir>/evidence.json` has, for each marker, every listen (pass, time span, source words, Korean) and the decision with its reason. Read it before you call a line wrong.
 - When the user asks for a check of the output: run `relisten.ts` on the ` ??` lines. If two of the three new readings agree with each other, or with one of the readings in `evidence.json`, set that text with `fix.ts`. If they still differ, leave the ` ??`: the line is unclear in the audio, and the editor must decide. Then read the medium lines in `evidence.json` against the script lines around them. Fix only a line whose meaning is clearly off; do not polish wording.
 
-## TCs are fixed
+## TCs and long lines
 
-Each translation goes on its marker's own line, under the TC the scriptwriter typed. No line is added and no TC is changed. Earlier runs split long translations into new `TC<tab>charName<tab>@@(lang) text` lines; the editors reported that those TCs drifted from the video and made editing hard, so on 2026-11-01 we agreed to keep the TCs fixed.
+**The writer's lines stay as typed.** Each translation goes on its marker's own line, under the TC the scriptwriter typed. No TC of the script is changed.
 
-- `replace.ts` replaces only the text after `@@(lang)`. Old `translations.json` files with `segments` are joined into one line.
-- `verify.ts` fails if the output has a different count of requested `@@` lines than the source, or if the text before `@@` (TC, speaker) changed on any line.
+**A long line gets added lines.** When the speech of a line is 30 s or more, `split.ts` cuts the translation into parts. The first part stays on the writer's line. Each other part is a new line below it, `TC<tab>speaker<tab>marker text`, in the style of the writer's line. Example (1124, TC 11453, 93 s of speech, 10 lines):
+
+```
+11453	주	@이 그분은... 그러니까, 그분이 드시던 음식은 먼저 또르텔리니 임브로도였어요.
+11458	주	@이 그리고 주방에서 보신 말딸리아띠요, 그 말딸리아띠. 그리고 말년에는 흑미를 드셨어요.
+11507	주	@이 우리 이탈리아에는 베네레라고 부르는 흑미, …
+```
+
+- **A writer's line with no TC stays with no TC** (the user's decision of 5 December 2026). 20 of the 49 long lines in the five Italy scripts have no TC of their own. The time of the first word of a line is the least reliable one: the two aligner runs agree on it for only 5 of those 20 lines, because other speech comes before it in the clip.
+- **History.** Up to 1 November 2026 long translations were split with TCs that the listening model wrote. The editors reported that those TCs drifted from the video, so we agreed to keep the TCs fixed. Since 5 December 2026 the TC of an added line comes from the aligner and is used only where the check passes (see "How it works", step 8).
+- **The writer's note `(짧게 끊어주세요)`** on a line is not a trigger (the user's decision): the length of the speech decides. Of the 11 lines with the note in the Italy scripts, 10 are 32.8 s or longer.
+- `replace.ts` replaces only the text after the marker, and adds the paragraphs of the parts. Old `translations.json` files with `segments` (TCs of the listening model) are joined into one line.
+- A split line counts as several requested lines when the translated file is read again (`--list` on the output shows more lines than the script has).
 
 ## Verify
 
-`verify.ts` is the check before delivery, and `run.ts` and `fix.ts` run it each time. It reads the output back and confirms: the zip is readable (adm-zip and `unzip -t`), every XML part is well-formed, every requested marker has its translation in order with the right speaker and language, no line was added and each line's TC and speaker are unchanged, low-confidence lines carry ` ??`, no text is double-escaped or slash-joined, and the `@@` lines that are not requested and all other script text are byte-identical to the source.
+`verify.ts` is the check before delivery, and `run.ts` and `fix.ts` run it each time. It reads the output back and confirms: the zip is readable (adm-zip and `unzip -t`), every XML part is well-formed, every requested marker has its translation in order with the right speaker and language, the start of each writer's line (TC, speaker) is unchanged, low-confidence lines carry ` ??`, no text is double-escaped or slash-joined, and the `@@` lines that are not requested and all other script text are byte-identical to the source. For a split line it also confirms: the parts joined are the translation; each added line has the TC of its part, the speaker and the marker; the TCs go up, lie after the TC above the line and not after the next TC of the script; no TC of the output is out of sequence that was in sequence in the script; and the output has exactly one more paragraph and one more requested line for each added part.
 
 `verify.ts` checks the document, not the content. A run in which the model answered nothing would still pass it, so `run.ts` stops with an error, and writes no file, when more than a quarter of the listening windows got no answer.
 
@@ -172,16 +203,19 @@ The spans are model output in tenths of a second, not an acoustic measurement. T
 | `src/prompt.ts` | The script-guided listening prompt and its response schema |
 | `src/listen.ts` | `listenOne()` / `listenPass()`: a window, a pass; what to do with a blocked window; the time limit for a window |
 | `src/reconcile.ts` | `decide()`: agreement between passes → reading and confidence |
+| `src/split.ts` | `splitLongLines()`: pairs the sentences, runs the aligner, picks the cuts of a long line; the limits in `SPLIT` |
+| `tools/align/align.sh`, `align.py` | The forced aligner (MMS-300M, Python through `uv`): JSON request on stdin, sentence start times on stdout |
+| `src/resplit.ts` | CLI: split the long lines of an episode that is already translated, deliver again; `splitWorkDir()` and `readingOf()` for `fix.ts` |
 | `src/llm.ts` | `callJson()`: Gemini over REST with schema, time limit, copies of slow calls, retries, two limits, token count |
-| `src/relisten.ts` | CLI: listen again to chosen lines (changes nothing) |
-| `src/fix.ts` | CLI: change one line, apply, verify, deliver again |
+| `src/relisten.ts` | CLI: listen again to chosen lines (changes no translation; keeps the readings in `relisten.json`) |
+| `src/fix.ts` | CLI: change one line or one part of a split line; takes span and heard words of a reading, splits a long line again; apply, verify, deliver again |
 | `src/parser.ts` | `parseMarkers()`: the authority on markers (index, speaker, TC), used by apply and verify |
-| `src/replace.ts` | `replaceMarkers()`: inserts translations into the XML; the `Translation` type |
+| `src/replace.ts` | `replaceMarkers()`: inserts translations into the XML and adds the lines of a split line; the `Translation` type |
 | `src/hwpx.ts` | `extractHwpx()` / `repackHwpx()` (repack clears the data-descriptor flag that hwp2hwpx sets) |
 | `src/apply.ts` | CLI: apply a `translations.json` to a HWPX |
 | `src/verify.ts` | CLI: check a translated HWPX against its source and `translations.json` |
 | `src/markers.ts` | CLI: dump markers and scenes as JSON |
-| `src/pipeline.test.ts` | `bun test`: timeline, windows, brief, audio slices, decisions, call wrapper |
+| `src/pipeline.test.ts` | `bun test`: timeline, windows, brief, audio slices, decisions, call wrapper, split of long lines |
 | `bench/bench.ts` | Benchmark on earlier episodes (see `bench/README.md`) |
 | `tools/hwp2hwpx/convert.sh` | `.hwp` → `.hwpx` (run.ts calls it) |
 
@@ -190,7 +224,10 @@ The spans are model output in tenths of a second, not an acoustic measurement. T
 - **`... listening windows got no answer (the Gemini project has reached its spending cap ...)`:** the monthly cap of the Google project is used up. The user must raise it at https://ai.studio/spend, or wait for the next month. This happened on 10 November 2026 after a day of benchmark runs (about 120 to 130 USD). A normal episode costs about 1.6 USD; a full benchmark run costs about 13 USD.
 - **`GEMINI_API_KEY is not set`, or `the Gemini API refused the key`:** the key in `.env` is missing or no longer valid (this happened on 5 and 9 November). Ask the user for a new key. Nothing else can be done.
 - **`NOTE: window b012: blocked (OTHER) on …` or `no answer in 150 s`:** that window failed in that pass. The other two passes cut the audio in a different way, so the lines are still decided, at most as medium. If many lines of one scene are ` ??`, run the command again: a pass with a failed window is listened to again.
-- **`no answer in 150 s` for many windows, or for all windows of one episode:** the windows waited too long for a call slot. The 150 s limit of a window starts when its pass starts, and a slow call starts copies after 20 s and 40 s that take slots too. On 5 December 2026, with models that took 30 to 90 s for a window under load, four episodes in one command failed in this way (the episodes at the end of the queue got no answer), and a second run made it worse, because a pass with one failed window is listened to again as a whole. Run one episode in each command when this happens. For lines that stay ` ??`, use `relisten.ts` and `fix.ts`; they make few calls. `fix.ts` does not change `speech_start` / `speech_end`, so a line that no pass heard gets no billable span from it.
+- **`no answer in 150 s` for many windows:** the model service is slow or does not answer. Since 5 December 2026 the wait for a call slot does not count in this limit and copies do not go above the call limit, so several episodes in one command do not cause it (checked with four benchmark episodes in one command, 560 windows: none failed; before the change the same command failed two times). A second run listens again to each pass that has a failed window, as a whole. For lines that stay ` ??`, use `relisten.ts` and `fix.ts`; they make few calls. `fix.ts` takes the time span and the heard words of a reading when the new text is that reading; a text typed by hand gets no span, so a line that no pass heard is then not billed and not split.
+- **`NOTE: the long lines were not split: …`:** the aligner did not run (`uv` is not installed, the model download failed, or the Python environment did not build). The delivered file is complete, with the long lines whole. Fix the cause and run `bun src/resplit.ts <work-dir>`; it needs no listening.
+- **`long lines: … not split: #N (…)`:** that line stays one line. The reasons: the aligner runs agree on no sentence start (noise, speech of two people at the same time, or a language that the aligner does not know well); the text is one sentence; the text was typed by hand with no heard words (see "After the run"); the model gave no cut of the two texts that passes the check. This is not an error.
+- **The split takes long:** the aligner needs about 20 s to start and then 2 to 3 s for each long line and each of its two runs, on the CPU. In a full run of 1123 the step took 39 s for 5 long lines; `resplit.ts` on 1124 (15 lines aligned) took 1 min 50 s with the decoding of the audio. Only one aligner process runs at a time, so several episodes in one command wait for each other in this step.
 - **Many 503 "high demand" answers:** the run goes on with backoff, copies and the fallback model, but it is slower. A later run is faster.
 - **`no @@ line has the style "bold"`:** the scriptwriter marked the requested lines in another way. The message lists the styles that the `@@` lines have. Run with `--list`, ask the user which style marks the requested lines, and give it with `--select`.
 - **`verify: FAILED`:** the delivered file is not written. The problems are printed. A count mismatch means `parseMarkers()` and `replaceMarkers()` disagree on a marker in this script; fix the parser, do not edit the output.

@@ -2,7 +2,7 @@
 // time, with the script lines for that stretch, and comes back as one
 // candidate for each marker.
 import { audioPart } from "./audio";
-import { callJson } from "./llm";
+import { callJson, type SlotWait } from "./llm";
 import { buildFillPrompt, FILL_SCHEMA, type Fill, type PromptOptions } from "./prompt";
 import type { ListenWindow } from "./windows";
 
@@ -26,8 +26,9 @@ export interface PassConfig {
   /** Used when the model blocks the window or is not available. */
   fallbackModel: string;
   /**
-   * Longest time to wait for one window, all tries together. After that the
-   * window counts as failed in this pass; the other passes still hear its lines.
+   * Longest time to work on one window, all tries together. The time that the
+   * window waits for a call slot does not count. After that the window counts
+   * as failed in this pass; the other passes still hear its lines.
    */
   windowLimitMs?: number;
 }
@@ -88,6 +89,7 @@ async function listenWindow(
   cfg: PassConfig,
   po: PromptOptions,
   mediaDur: number,
+  wait?: SlotWait,
 ): Promise<{ fills: Fill[] | null; reason?: string; latencyMs: number }> {
   const tries: { model: string; win: ListenWindow }[] = [
     { model: cfg.model, win: w },
@@ -106,6 +108,7 @@ async function listenWindow(
       hedgeAfterMs: [20_000, 40_000],
       attempts: 2,
       label: `${cfg.name} ${w.id}`,
+      wait,
     });
     latencyMs += r.latencyMs;
     const got = r.value;
@@ -146,12 +149,26 @@ export async function listenOne(
 ): Promise<WindowResult> {
   // One window must not hold up the run: a dead connection went through
   // three tries with three models and took minutes.
+  // The limit is for the calls, not for the queue. With several episodes in
+  // one command a window can wait minutes for a call slot; when that time
+  // counted, the windows at the end of the queue failed before they were sent.
   const limit = cfg.windowLimitMs ?? WINDOW_LIMIT_MS;
+  const wait: SlotWait = { ms: 0, since: null };
+  const t0 = performance.now();
+  const worked = () => {
+    const now = performance.now();
+    return now - t0 - wait.ms - (wait.since === null ? 0 : now - wait.since);
+  };
   let timer: ReturnType<typeof setTimeout> | undefined;
   const r = await Promise.race([
-    listenWindow(w, pcm, cfg, po, mediaDur),
+    listenWindow(w, pcm, cfg, po, mediaDur, wait),
     new Promise<{ fills: null; reason: string; latencyMs: number }>((resolve) => {
-      timer = setTimeout(() => resolve({ fills: null, reason: `no answer in ${Math.round(limit / 1000)} s`, latencyMs: limit }), limit);
+      const look = () => {
+        const left = limit - worked();
+        if (left <= 0) resolve({ fills: null, reason: `no answer in ${Math.round(limit / 1000)} s`, latencyMs: performance.now() - t0 });
+        else timer = setTimeout(look, Math.min(left, 1000));
+      };
+      timer = setTimeout(look, Math.min(limit, 1000));
     }),
   ]);
   clearTimeout(timer);

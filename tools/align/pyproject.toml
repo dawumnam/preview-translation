@@ -1,0 +1,15 @@
+[project]
+name = "align"
+version = "0.1.0"
+description = "Forced alignment of the heard words to the audio, for the split of long lines (src/split.ts)"
+requires-python = ">=3.12,<3.13"
+# The versions are fixed: the times must be the same on each run and on each machine.
+dependencies = [
+  "torch==2.15.0",
+  "transformers==4.57.6",
+  "numpy==2.5.5",
+  "ctc-forced-aligner @ git+https://github.com/MahmoudAshraf97/ctc-forced-aligner.git@277720ff832f6ec92bc97e32c7a6eda5dc466277",
+]
+
+[tool.uv]
+package = false

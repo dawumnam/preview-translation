@@ -1,5 +1,6 @@
 // Tests for the parts that have no model in them: the script timeline, the
-// window plan, the audio slices, the agreement measure and the call wrapper.
+// window plan, the audio slices, the agreement measure, the call wrapper and
+// the split of long lines.
 //   bun test
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import fs from "fs";
@@ -7,14 +8,16 @@ import os from "os";
 import path from "path";
 import { sliceWav, SAMPLE_RATE } from "./audio";
 import { tidyGlossary } from "./brief";
-import { callJson, resetRefusal } from "./llm";
+import { callJson, copyDelay, resetPace, resetRefusal, setConcurrency } from "./llm";
 import { listenOne, type Candidate } from "./listen";
 import { findMarker, parseMarkers } from "./parser";
 import { buildFillPrompt } from "./prompt";
 import { decide, textSim } from "./reconcile";
-import { replaceMarkers, type Translation } from "./replace";
+import { partsOf, replaceMarkers, tcText, type Translation } from "./replace";
 import { parseScript } from "./script";
 import { colorFamily, describeStyle, formatStyleReport, parseSelect, readStyles, ruleText, selectIds, styleReport } from "./select";
+import { chooseCuts, cutPoints, cutText, makeParts, splitLongLines, SPLIT, type AlignJob, type Pairing } from "./split";
+import { readingOf } from "./resplit";
 import { DEFAULT_WINDOW, planWindows } from "./windows";
 
 const TAB = '<hp:tab width="1" leader="0" type="1"/>';
@@ -224,7 +227,15 @@ describe("model calls", () => {
     globalThis.fetch = realFetch;
     process.env.GEMINI_API_KEY = realKey;
     resetRefusal();
+    resetPace();
+    setConcurrency(128);
   });
+  const AUDIO = { inlineData: { mimeType: "audio/wav", data: "" } };
+  const later = (ms: number, value: unknown, init: any) =>
+    new Promise<Response>((resolve, reject) => {
+      const t = setTimeout(() => resolve(ok(value)), ms);
+      init.signal.addEventListener("abort", () => (clearTimeout(t), reject(new Error("aborted"))));
+    });
   const reply = (obj: unknown, status = 200) => new Response(JSON.stringify(obj), { status });
   const ok = (value: unknown) => reply({ candidates: [{ finishReason: "STOP", content: { parts: [{ text: JSON.stringify(value) }] } }] });
   const base = { model: "m", parts: [{ text: "x" }], schema: { type: "ARRAY" } };
@@ -279,6 +290,55 @@ describe("model calls", () => {
     const r = await callJson<number[]>({ ...base, hedgeAfterMs: [60_000], attempts: 2 });
     expect(r.value).toEqual([2]);
     expect(performance.now() - t0).toBeLessThan(5_000); // does not wait for the 60 s copy
+  });
+
+  test("a copy starts only when the call is slow for its model", () => {
+    expect(copyDelay(20_000, 0, null)).toBe(20_000); // too few calls to know the model: the delay as given
+    expect(copyDelay(20_000, 0, 8_000)).toBe(20_000); // a fast model: the delay as given
+    expect(copyDelay(20_000, 0, 32_000)).toBe(48_000); // a model that needs 32 s: not after 20 s
+    expect(copyDelay(40_000, 1, 32_000)).toBe(80_000);
+    expect(copyDelay(20_000, 0, Infinity)).toBe(Infinity); // fewer than half of the calls have answered
+  });
+
+  test("when most calls are still in flight, no call gets a copy", async () => {
+    process.env.GEMINI_API_KEY = "test";
+    let n = 0;
+    globalThis.fetch = ((_: any, init: any) => (n++, later(80, [1], init))) as any;
+    const rs = await Promise.all(Array.from({ length: 10 }, () => callJson<number[]>({ ...base, hedgeAfterMs: [10, 20], attempts: 1 })));
+    expect(rs.every((r) => r.value?.[0] === 1)).toBe(true);
+    expect(n).toBe(10); // all ten take 80 ms, so none is slow: the old rule sent 30 requests
+  });
+
+  test("copies do not take the calls in flight above the limit", async () => {
+    process.env.GEMINI_API_KEY = "test";
+    setConcurrency(2);
+    let inFlight = 0;
+    let most = 0;
+    globalThis.fetch = ((_: any, init: any) => {
+      most = Math.max(most, ++inFlight);
+      return later(60, [1], init).finally(() => inFlight--);
+    }) as any;
+    const rs = await Promise.all(Array.from({ length: 5 }, () => callJson<number[]>({ ...base, parts: [AUDIO], hedgeAfterMs: [10, 20], attempts: 1 })));
+    expect(rs.every((r) => r.value?.[0] === 1)).toBe(true);
+    expect(most).toBe(2);
+  });
+
+  test("the wait for a call slot does not count in the time limit of a window", async () => {
+    process.env.GEMINI_API_KEY = "test";
+    setConcurrency(1);
+    globalThis.fetch = ((_: any, init: any) => later(120, [], init)) as any;
+    const pcm = path.join(os.tmpdir(), `pt-test-queue-${process.pid}.pcm`);
+    fs.writeFileSync(pcm, Buffer.alloc(SAMPLE_RATE * 2 * 5));
+    try {
+      const { lines } = parseScript(SCRIPT, BOLD);
+      const w = planWindows(lines, { ...DEFAULT_WINDOW, mediaDur: 5 })[0];
+      const cfg = { name: "A", model: "m", thinkingLevel: "LOW" as const, fallbackModel: "f", windowLimitMs: 200 };
+      // Three windows, one call slot, 120 ms for a call: the last one waits 240 ms, longer than the limit.
+      const rs = await Promise.all([0, 1, 2].map(() => listenOne(cfg, w, pcm, {}, 5)));
+      expect(rs.map((r) => r.failed)).toEqual([undefined, undefined, undefined]);
+    } finally {
+      fs.rmSync(pcm, { force: true });
+    }
   });
 
   test("the spending cap stops all later calls at once", async () => {
@@ -460,5 +520,202 @@ describe("markers with one @", () => {
     const back = parseMarkers(out, BOLD).markers;
     expect(back.map((m) => [m.charName, m.language, m.timestamp])).toEqual(markers.map((m) => [m.charName, m.language, m.timestamp]));
     expect(back.map((m) => findMarker(m.rawText)!.rest.trim())).toEqual(["번역 0", "번역 1", "번역 2 ??", "번역 3"]);
+  });
+});
+
+describe("long lines", () => {
+  // One requested line at TC 10:00 with 40 s of speech, between two lines of the crew.
+  const LONG = doc([p(["# 식당"]), p(["0955", "큐", "맛이 어때요?"]), p(["1000", "주", "@@(이)"], true), p(["1100", "큐", "감사합니다"])]);
+  const KO = "하나예요. 둘이에요. 셋이에요. 넷이에요.";
+  const SRC = "Uno. Due. Tre. Quattro.";
+  const line = (over: Partial<Translation> = {}): Translation => ({
+    markerIndex: 0, language: "이", charName: "주", timestamp: 600, scene: "식당",
+    speech_start: 601, speech_end: 641, translation: KO, confidence: "high", ...over,
+  });
+  const K4 = ["하나예요.", "둘이에요.", "셋이에요.", "넷이에요."];
+  const S4 = ["Uno.", "Due.", "Tre.", "Quattro."];
+  /** The model's part in the tests: the two texts cut at their sentence ends. */
+  const pairer = async (): Promise<Pairing> => ({ S: S4, K: K4, language: "ita" });
+  const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), "split-"));
+
+  test("the pieces of a model are taken from the text itself", () => {
+    expect(cutText(KO, K4, true)).toEqual(K4);
+    // The model's copy can differ in spaces and punctuation; the result is the text as it is.
+    expect(cutText("Lui mangiava... Allora, sì!  Come?", ["Lui mangiava…", "Allora sì !", "come"], false)).toEqual(["Lui mangiava...", "Allora, sì!", "Come?"]);
+    expect(cutText(KO, K4, true)!.join(" ")).toBe(KO);
+    // A group of sentences in one piece.
+    expect(cutText(KO, ["하나예요. 둘이에요.", "셋이에요. 넷이에요."], true)).toEqual(["하나예요. 둘이에요.", "셋이에요. 넷이에요."]);
+  });
+
+  test("pieces that are not the text letter for letter are refused", () => {
+    expect(cutText(KO, ["하나예요.", "둘이에요.", "넷이에요."], true)).toBeNull(); // a sentence left out
+    expect(cutText(KO, ["하나예요.", "둘입니다.", "셋이에요.", "넷이에요."], true)).toBeNull(); // a word changed
+    expect(cutText(KO, [...K4, "다섯이에요."], true)).toBeNull(); // a sentence added
+    expect(cutText(KO, [], true)).toBeNull();
+    expect(cutText(KO, ["하나예요.", "...", "둘이에요. 셋이에요. 넷이에요."], true)).toBeNull(); // a piece with no letter
+    // A cut inside a Korean word would put a space into the text.
+    expect(cutText(KO, ["하나", "예요. 둘이에요. 셋이에요. 넷이에요."], true)).toBeNull();
+  });
+
+  test("a language with no sentence marks and a language with no spaces can be cut", () => {
+    const thai = "สวัสดีครับ วันนี้เราจะทำต้มยำกุ้ง ใส่พริกเยอะไหมครับ";
+    expect(cutText(thai, ["สวัสดีครับ", "วันนี้เราจะทำต้มยำกุ้ง", "ใส่พริกเยอะไหมครับ"], false)).toEqual(["สวัสดีครับ", "วันนี้เราจะทำต้มยำกุ้ง", "ใส่พริกเยอะไหมครับ"]);
+    expect(cutText("好的。谢谢！你呢？", ["好的。", "谢谢！", "你呢？"], false)).toEqual(["好的。", "谢谢！", "你呢？"]);
+    expect(cutText("नमस्ते। आज हम चाय बनाएंगे।", ["नमस्ते।", "आज हम चाय बनाएंगे।"], false)).toEqual(["नमस्ते।", "आज हम चाय बनाएंगे।"]);
+  });
+
+  test("the start of a piece is a possible cut only when the two aligner runs agree", () => {
+    const starts = [[601, 611.2, 621.0, 631.4], [601, 611.4, 624.0, 631.4]];
+    // Piece 3 differs by 3 s between the runs: no cut there.
+    expect(cutPoints(starts, 600, 660)).toEqual([{ t: 611.2, k: 1 }, { t: 631.4, k: 3 }]);
+    // A new TC lies after the TC above the line and not after the next TC of the script.
+    expect(cutPoints(starts, 611, 660)).toEqual([{ t: 631.4, k: 3 }]);
+    expect(cutPoints(starts, 600, 620)).toEqual([{ t: 611.2, k: 1 }]);
+  });
+
+  test("the cuts give parts near the target length, and no part is shorter than the minimum", () => {
+    const points = [3, 9, 12, 21, 29, 33, 38].map((t, k) => ({ t, k: k + 1 }));
+    const cuts = chooseCuts(0, 40, points, 10, 5);
+    expect(cuts.map((c) => c.t)).toEqual([9, 21, 29]);
+    const ends = [0, ...cuts.map((c) => c.t), 40];
+    for (let i = 1; i < ends.length; i++) expect(ends[i] - ends[i - 1]).toBeGreaterThanOrEqual(5);
+    expect(chooseCuts(0, 40, [], 10, 5)).toEqual([]);
+    expect(chooseCuts(0, 40, [{ t: 2, k: 1 }, { t: 38, k: 2 }], 10, 5)).toEqual([]);
+  });
+
+  test("the parts hold all the text; the first part has no TC", () => {
+    const parts = makeParts(K4, [{ t: 611.2, k: 1 }, { t: 631.9, k: 3 }]);
+    expect(parts).toEqual([{ text: "하나예요." }, { tc: 611, text: "둘이에요. 셋이에요." }, { tc: 631, text: "넷이에요." }]);
+    expect(parts.map((x) => x.text).join(" ")).toBe(KO);
+  });
+
+  test("the TC is written as the scripts write it", () => {
+    expect(tcText(611)).toBe("1011");
+    expect(tcText(59)).toBe("0059");
+    expect(tcText(4498.9)).toBe("11458");
+  });
+
+  test("a split line gets one more paragraph for each part, with TC, speaker and marker", () => {
+    const t = line({ confidence: "low", parts: [{ text: "하나예요." }, { tc: 611, text: "둘이에요. 셋이에요." }, { tc: 631, text: "넷이에요." }] });
+    const out = replaceMarkers(LONG, [t], BOLD);
+    const paras = [...out.matchAll(/<hp:p[ >].*?<\/hp:p>/g)].map((m) => m[0]);
+    expect(paras.length).toBe(4 + 2);
+    expect(paras[2]).toBe(p(["1000", "주", "@@(이) 하나예요. ??"], true));
+    expect(paras[3]).toBe(p(["1011", "주", "@@(이) 둘이에요. 셋이에요. ??"], true));
+    expect(paras[4]).toBe(p(["1031", "주", "@@(이) 넷이에요. ??"], true));
+    expect(paras[5]).toBe(p(["1100", "큐", "감사합니다"]));
+    // The added lines are requested lines of the same speaker, and their TCs are in sequence.
+    const ms = parseMarkers(out, BOLD).markers;
+    expect(ms.map((m) => [m.timestamp, m.charName, m.language])).toEqual([[600, "주", "이"], [611, "주", "이"], [631, "주", "이"]]);
+    expect(parseScript(out, BOLD).lines.some((l) => l.tcSuspect !== undefined)).toBe(false);
+  });
+
+  test("parts that do not give the full text are not used", () => {
+    const t = line({ parts: [{ text: "하나예요." }, { tc: 611, text: "둘이에요." }] });
+    expect(partsOf(t)).toBeNull();
+    expect(replaceMarkers(LONG, [t], BOLD)).toContain(`@@(이) ${KO}</hp:t>`);
+    expect(partsOf(line({ parts: [{ text: "하나예요. 둘이에요." }, { text: "셋이에요. 넷이에요." }] }))).toBeNull();
+  });
+
+  test("a long line is split, a short line is not, and a second run asks nobody", async () => {
+    const dir = tmp();
+    const { lines } = parseScript(LONG, BOLD);
+    let aligned: AlignJob[] = [];
+    let paired = 0;
+    const run = (ts: Translation[], sources = new Map([[0, SRC]])) =>
+      splitLongLines({
+        translations: ts, sources, lines, pcm: "none", workDir: dir, model: "none",
+        aligner: async (_pcm, jobs) => {
+          aligned = jobs;
+          return new Map(jobs.map((j) => [j.id, { starts: [[601, 611.2, 621.0, 631.4], [601.3, 611.2, 621.1, 631.4]] }]));
+        },
+        pairer: async (source, ko) => {
+          expect([source, ko]).toEqual([SRC, KO]);
+          paired++;
+          return pairer();
+        },
+      });
+
+    const t = line();
+    const r = await run([t]);
+    expect(r).toEqual({ long: 1, split: 1, added: 3, notSplit: [] });
+    expect(aligned).toEqual([{ id: "0", start: 601, end: 641, lang: "ita", sentences: ["Uno.", "Due.", "Tre.", "Quattro."] }]);
+    expect(t.parts).toEqual([{ text: "하나예요." }, { tc: 611, text: "둘이에요." }, { tc: 621, text: "셋이에요." }, { tc: 631, text: "넷이에요." }]);
+
+    // The same line again: the pairing and the times come from split.json.
+    aligned = [];
+    const again = line();
+    await run([again]);
+    expect(paired).toBe(1);
+    expect(aligned).toEqual([]);
+    expect(again.parts).toEqual(t.parts);
+
+    // Speech shorter than the limit: the line stays whole, and old parts are removed.
+    const short = line({ speech_end: 601 + SPLIT.minSpan - 1, parts: t.parts });
+    expect(await run([short])).toEqual({ long: 0, split: 0, added: 0, notSplit: [] });
+    expect(short.parts).toBeUndefined();
+
+    // No heard words (the text was changed by hand): reported, not split.
+    const byHand = line();
+    const r2 = await run([byHand], new Map());
+    expect(r2.split).toBe(0);
+    expect(r2.notSplit.map((n) => n.marker)).toEqual([0]);
+    expect(byHand.parts).toBeUndefined();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  test("a long line with no heard words keeps the parts that it has", async () => {
+    // One part was changed with fix.ts: the text is no longer a reading, and the cuts are still those of the speech.
+    const dir = tmp();
+    const parts = [{ text: "하나예요." }, { tc: 611, text: "둘입니다. 셋이에요." }, { tc: 631, text: "넷이에요." }];
+    const t = line({ translation: parts.map((x) => x.text).join(" "), parts });
+    let asked = 0;
+    const r = await splitLongLines({
+      translations: [t], sources: new Map(), lines: parseScript(LONG, BOLD).lines, pcm: "none", workDir: dir, model: "none",
+      aligner: async () => (asked++, new Map()),
+      pairer: async () => (asked++, null),
+    });
+    expect(r).toEqual({ long: 1, split: 1, added: 2, notSplit: [] });
+    expect(t.parts).toEqual(parts);
+    expect(asked).toBe(0);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  test("a text that is a reading of the line brings its heard words and its time span", () => {
+    const dir = tmp();
+    fs.writeFileSync(path.join(dir, "evidence.json"), JSON.stringify([{ marker: 0, listens: [{ pass: "A", heard: false, source: "", ko: "", start: 600, end: 600 }] }]));
+    fs.writeFileSync(path.join(dir, "relisten.json"), JSON.stringify({ 0: [{ ko: "하나예요.  둘이에요.", source: "Uno. Due.", start: 601, end: 641 }] }));
+    expect(readingOf(dir, 0, " 하나예요. 둘이에요. ")).toEqual({ ko: "하나예요.  둘이에요.", source: "Uno. Due.", start: 601, end: 641 });
+    // A text typed by hand is no reading; the reading of another line does not count.
+    expect(readingOf(dir, 0, "하나예요. 둘입니다.")).toBeNull();
+    expect(readingOf(dir, 1, "하나예요. 둘이에요.")).toBeNull();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  test("a line that the model leaves in one piece stays whole", async () => {
+    const dir = tmp();
+    const t = line();
+    const r = await splitLongLines({
+      translations: [t], sources: new Map([[0, SRC]]), lines: parseScript(LONG, BOLD).lines, pcm: "none", workDir: dir, model: "none",
+      aligner: async () => new Map(),
+      pairer: async () => ({ S: [SRC], K: [KO], language: "ita" }),
+    });
+    expect(r.notSplit).toEqual([{ marker: 0, reason: "the text is one sentence" }]);
+    expect(t.parts).toBeUndefined();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  test("where the aligner runs agree on no sentence start, the line stays whole", async () => {
+    const dir = tmp();
+    const t = line();
+    const r = await splitLongLines({
+      translations: [t], sources: new Map([[0, SRC]]), lines: parseScript(LONG, BOLD).lines, pcm: "none", workDir: dir, model: "none",
+      aligner: async (_pcm, jobs) => new Map(jobs.map((j) => [j.id, { starts: [[601, 611, 621, 631], [601, 614, 625, 628]] }])),
+      pairer: async () => ({ ...(await pairer()), language: null }),
+    });
+    expect(r.split).toBe(0);
+    expect(r.notSplit[0].reason).toContain("agree on no sentence start");
+    expect(t.parts).toBeUndefined();
+    fs.rmSync(dir, { recursive: true, force: true });
   });
 });
