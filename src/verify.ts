@@ -10,7 +10,7 @@ import fs from "fs";
 import path from "path";
 import AdmZip from "adm-zip";
 import { extractHwpx } from "./hwpx";
-import { parseMarkers } from "./parser";
+import { findMarker, hasMarker, parseMarkers, tText } from "./parser";
 import { translationText, type Translation } from "./replace";
 import { ruleText, selectFor, takeSelectArg } from "./select";
 
@@ -85,7 +85,7 @@ for (let i = 0; i < Math.min(outMarkers.length, srcMarkers.length); i++) {
   const m = srcMarkers[i];
   const t = byIndex.get(m.index);
   const where = `marker ${m.index}`;
-  const head = (raw: string) => raw.slice(0, raw.indexOf("@@"));
+  const head = (raw: string) => raw.slice(0, findMarker(raw)?.at ?? 0);
   if (o.timestamp !== m.timestamp) problem(`${where}: TC ${o.timestamp}s, script has ${m.timestamp}s`);
   if (head(o.rawText) !== head(m.rawText))
     problem(`${where}: line start before @@ changed\n    got: ${head(o.rawText)}\n    exp: ${head(m.rawText)}`);
@@ -93,7 +93,7 @@ for (let i = 0; i < Math.min(outMarkers.length, srcMarkers.length); i++) {
   if (o.charName !== m.charName) problem(`${where}: speaker ${o.charName}, expected ${m.charName}`);
   if (!t) continue;
   const exp = translationText(t) + (t.confidence === "low" ? " ??" : "");
-  const got = decode(o.rawText.replace(/^.*?@@(\([^)]+\))?\s*/, ""));
+  const got = decode((findMarker(o.rawText)?.rest ?? "").replace(/^\s*/, ""));
   if (got !== exp) problem(`${where}: text differs\n    got: ${got.slice(0, 60)}\n    exp: ${exp.slice(0, 60)}`);
   if (/&(amp|lt|gt|quot);/.test(got)) problem(`${where}: double-escaped text "${got.slice(0, 40)}"`);
   if (/\s\/\s/.test(got)) problem(`${where}: " / " join in text`);
@@ -102,9 +102,10 @@ for (let i = 0; i < Math.min(outMarkers.length, srcMarkers.length); i++) {
 // --- 5. @@ runs that are not requested are untouched (line-layout cache aside, which
 // replace.ts strips everywhere).
 const stripLayout = (s: string) => s.replace(/<hp:linesegarray>[\s\S]*?<\/hp:linesegarray>/g, "");
+const tTexts = (xml: string) => [...xml.matchAll(/<hp:t>(.*?)<\/hp:t>/gs)].map((m) => m[1]);
 const nonBold = (xml: string) =>
   [...xml.matchAll(/<hp:run\s+charPrIDRef="(\d+)">(.*?)<\/hp:run>/gs)]
-    .filter(([, id, content]) => content.includes("@@") && !src.selectedIds.has(id))
+    .filter(([, id, content]) => !src.selectedIds.has(id) && tTexts(content).some((t) => hasMarker(tText(t))))
     .map(([, , content]) => stripLayout(content));
 const nbSrc = nonBold(src.xml);
 const nbOut = nonBold(outXml);
@@ -113,7 +114,7 @@ else nbSrc.forEach((r, i) => r !== nbOut[i] && problem(`@@ run ${i} that is not 
 
 // --- 6. All other text is unchanged.
 const plainText = (xml: string) =>
-  [...xml.matchAll(/<hp:t>(.*?)<\/hp:t>/gs)].map((m) => m[1]).filter((t) => !t.includes("@@")).join("\n");
+  tTexts(xml).filter((t) => !hasMarker(tText(t))).join("\n");
 if (plainText(src.xml) !== plainText(outXml)) problem("non-marker text differs between source and output");
 
 // --- Report

@@ -1,3 +1,5 @@
+import { MARKER_SRC } from "./parser";
+
 export interface TranslationSegment {
   timestamp: number; // seconds from the start of the media
   text: string;
@@ -52,11 +54,11 @@ export function replaceMarkers(
     translationMap.set(t.markerIndex, t);
   }
 
-  // Match each <hp:run> in a requested style that contains an @@ marker (with optional language code) in document order
+  // Match each <hp:run> in a requested style that contains a marker (@@ or @, with optional language code) in document order
   const idPattern = [...selectedIds].join("|");
   const regex = new RegExp(
     `(<hp:run\\s+charPrIDRef="(?:${idPattern})"><hp:t>(?:[^<]|<hp:tab[^/]*\\/>)*)` +
-    `(@@(?:\\([^)]+\\))?)(?:[^<]|<hp:tab[^/]*\\/>)*(</hp:t>)`,
+    `(${MARKER_SRC})(?:[^<]|<hp:tab[^/]*\\/>)*(</hp:t>)`,
     "g",
   );
 

@@ -11,7 +11,7 @@
 // slip of the hand. styleReport() lists those lines so that a person decides.
 import fs from "fs";
 import path from "path";
-import { formatTimestamp, parseTimestamp } from "./parser";
+import { formatTimestamp, hasMarker, parseTimestamp } from "./parser";
 
 export interface CharStyle {
   bold: boolean;
@@ -169,7 +169,7 @@ export function styleReport(xml: string, styles: Map<string, CharStyle>, rule: R
     const text = fields.filter(Boolean).join(" ");
     for (const r of runs) {
       const style = styles.get(r.id) ?? PLAIN;
-      for (const t of r.texts) if (t.includes("@@")) found.push({ style, selected: matches(style, rule), tc, text });
+      for (const t of r.texts) if (hasMarker(t)) found.push({ style, selected: matches(style, rule), tc, text });
     }
   }
 

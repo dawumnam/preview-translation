@@ -9,9 +9,10 @@ import { sliceWav, SAMPLE_RATE } from "./audio";
 import { tidyGlossary } from "./brief";
 import { callJson, resetRefusal } from "./llm";
 import { listenOne, type Candidate } from "./listen";
-import { parseMarkers } from "./parser";
+import { findMarker, parseMarkers } from "./parser";
 import { buildFillPrompt } from "./prompt";
 import { decide, textSim } from "./reconcile";
+import { replaceMarkers, type Translation } from "./replace";
 import { parseScript } from "./script";
 import { colorFamily, describeStyle, formatStyleReport, parseSelect, readStyles, ruleText, selectIds, styleReport } from "./select";
 import { DEFAULT_WINDOW, planWindows } from "./windows";
@@ -401,5 +402,63 @@ describe("line selection", () => {
     expect(wide.doubtful.some((d) => d.style === "plain")).toBe(false);
     expect(formatStyleReport(wide)[0]).toBe('selection "bold": 3 of 5 @@ lines');
     expect(formatStyleReport(styleReport(XML, styles, parseSelect("bold green"))).join("\n")).toContain("No @@ line has this style");
+  });
+});
+
+describe("markers with one @", () => {
+  // Script 1124 of the Italy shoot: "@이" and "@" in place of "@@(이)".
+  const ONE = doc([
+    p(["# 레스토랑"]),
+    p(["1525", "큐", "@이"], true), // marker 0
+    p(["", "주", "@이 ~ 1600"], true), // marker 1, with the end of the turn
+    p(["1610", "주", "@ (짧게 끊어주세요)"], true), // marker 2, no language code, a note
+    p(["", "큐", "@이"]), // not requested
+    p(["1700", "큐", "아! @이 불로레"]), // not requested, Korean before the marker
+    p(["1710", "피", "메일은 pd@example.com 으로"], true), // an address is not a marker
+    p(["1720", "주", "@@"], true), // marker 3
+  ]);
+
+  test("the forms of a marker", () => {
+    expect(findMarker("큐 @@(조) 메모")).toEqual({ at: 2, mark: "@@(조)", language: "조", rest: " 메모" });
+    expect(findMarker("@@")!.language).toBe("영");
+    expect(findMarker("주 @이")).toEqual({ at: 2, mark: "@이", language: "이", rest: "" });
+    expect(findMarker("@(이) 메모")!.mark).toBe("@(이)");
+    expect(findMarker("@ (짧게 끊어주세요)")).toEqual({ at: 0, mark: "@", language: "영", rest: " (짧게 끊어주세요)" });
+    expect(findMarker("@이탈리아")!.mark).toBe("@"); // 이 opens a word here: it is not a code
+    expect(findMarker("pd@example.com")).toBeNull();
+    expect(findMarker("대사만 있는 줄")).toBeNull();
+  });
+
+  test("the parser, the timeline and the style report count the same lines", () => {
+    const { markers } = parseMarkers(ONE, BOLD);
+    expect(markers.map((m) => [m.charName, m.language, m.timestamp])).toEqual([
+      ["큐", "이", 925], ["주", "이", 925], ["주", "영", 970], ["주", "영", 1040],
+    ]);
+    expect(markers[1].endTimestamp).toBe(960);
+    expect(markers[2].hint).toBe("(짧게 끊어주세요)");
+    const { lines } = parseScript(ONE, BOLD);
+    expect(lines.filter((l) => l.kind === "marker").length).toBe(4);
+    expect(lines.filter((l) => l.kind === "unrequested").map((l) => l.text.replace(/\s+/g, " "))).toEqual(["", "아! 불로레"]);
+    const styles = new Map([["12", { bold: true, italic: false, underline: false, color: null, hex: null, highlight: false }]]);
+    const r = styleReport(ONE, styles, parseSelect("bold"));
+    expect([r.selected, r.other]).toEqual([4, 2]);
+  });
+
+  test("the translation goes after the marker; the marker stays as the writer typed it", () => {
+    const { markers } = parseMarkers(ONE, BOLD);
+    const tr: Translation[] = markers.map((m) => ({
+      markerIndex: m.index, language: m.language, charName: m.charName, timestamp: m.timestamp, scene: m.scene,
+      translation: `번역 ${m.index}`, confidence: m.index === 2 ? "low" : "high",
+    }));
+    const out = replaceMarkers(ONE, tr, BOLD);
+    expect(out).toContain(`큐${TAB}@이 번역 0</hp:t>`);
+    expect(out).toContain(`주${TAB}@이 번역 1</hp:t>`);
+    expect(out).toContain(`주${TAB}@ 번역 2 ??</hp:t>`);
+    expect(out).toContain(`주${TAB}@@ 번역 3</hp:t>`);
+    expect(out).toContain(`큐${TAB}아! @이 불로레</hp:t>`);
+    expect(out).toContain("pd@example.com 으로</hp:t>");
+    const back = parseMarkers(out, BOLD).markers;
+    expect(back.map((m) => [m.charName, m.language, m.timestamp])).toEqual(markers.map((m) => [m.charName, m.language, m.timestamp]));
+    expect(back.map((m) => findMarker(m.rawText)!.rest.trim())).toEqual(["번역 0", "번역 1", "번역 2 ??", "번역 3"]);
   });
 });
