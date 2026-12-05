@@ -20,9 +20,10 @@ import { execFileSync } from "child_process";
 import fs from "fs";
 import path from "path";
 import { extractHwpx, repackHwpx } from "./hwpx";
-import { unionSeconds } from "./pipeline";
+import { saveBilling } from "./billing";
 import { partsOf, replaceMarkers, type Translation } from "./replace";
 import { readingOf, splitWorkDir } from "./resplit";
+import { parseScript } from "./script";
 import { ruleText } from "./select";
 import { SPLIT } from "./split";
 
@@ -108,23 +109,12 @@ if (splitAgain) {
   }
 }
 
-// The billable figure follows the spans and the confidence of the lines.
-const durFile = path.join(workDir, "speech_duration.json");
-if (fs.existsSync(durFile)) {
-  const d = JSON.parse(fs.readFileSync(durFile, "utf-8"));
-  const spans = (keep: (x: Translation) => boolean): [number, number][] =>
-    translations.filter(keep).map((x) => [x.speech_start ?? x.timestamp, x.speech_end ?? x.timestamp]);
-  const all = unionSeconds(spans(() => true));
-  if (all !== d.billable_sec) console.log(`  billable: ${all} s (was ${d.billable_sec} s)`);
-  d.billable_sec = all;
-  d.billable_min = Math.round((all / 60) * 10) / 10;
-  d.of_which_only_low_confidence_lines_sec = Math.round((all - unionSeconds(spans((x) => x.confidence !== "low"))) * 10) / 10;
-  d.markers_low_confidence = translations.filter((x) => x.confidence === "low").length;
-  d.markers_not_heard = translations.filter((x) => (x.speech_end ?? 0) <= (x.speech_start ?? 0)).length;
-  fs.writeFileSync(durFile, JSON.stringify(d, null, 1));
-}
-
 const hwpx = extractHwpx(ep.hwpx, ep.select);
+// The billable time follows the time spans and the confidence of the lines (billing.ts).
+const durFile = path.join(workDir, "speech_duration.json");
+const before = fs.existsSync(durFile) ? JSON.parse(fs.readFileSync(durFile, "utf-8")).billable_sec : undefined;
+const bill = saveBilling(workDir, ep.hwpx, parseScript(hwpx.xml, hwpx.selectedIds).lines, translations);
+if (before !== undefined && before !== bill.billableSec) console.log(`  billable: ${bill.billableSec} s (was ${before} s)`);
 const outPath = repackHwpx(hwpx, replaceMarkers(hwpx.xml, translations, hwpx.selectedIds));
 try {
   const out = execFileSync("bun", [path.join(import.meta.dir, "verify.ts"), ep.hwpx, "--select", ruleText(hwpx.rule)], { cwd: path.resolve(import.meta.dir, "..") });

@@ -185,9 +185,24 @@ On the eight Georgia episodes: 86% high, 9.5% medium, 4.2% low (40 of 949 lines;
 
 ## Billing
 
-**What counts: the audio each translation was written from.** Each line has `speech_start` / `speech_end` in `translations.json`: the span of the turn that the chosen reading reported. The billable figure is the union of those spans, counted once where spans overlap. A line that no pass heard has no span. The run also prints how many of the seconds come from ` ??` lines alone, so that share can be taken out or held back until an editor confirms those lines. The figure is in the run output and in `<work-dir>/speech_duration.json`.
+**Translation lines that follow each other in the script are one block, and a block is billed in one of two ways** (`billing.ts`, the user's rule of 5 December 2026):
 
-The spans are model output in tenths of a second, not an acoustic measurement. Two runs of the same episode differ by 1–3%. Against the earlier deliveries the new figure is 96% in total over the eight Georgia episodes (7,435 s against 7,732 s), and 110 s of it come from ` ??` lines alone.
+| Way | When | What is billed |
+|---|---|---|
+| By the script | The first line of the block has a TC of its own, and the line directly after the block has a TC of its own | From the TC of the first line to the TC of the line after the block |
+| By the heard speech | One of the two TCs is not there | The time spans of the block's lines (`speech_start` / `speech_end` in `translations.json`: the span of the turn that the chosen reading reported) |
+
+- **Why the script first.** The TCs need no model and no audio, the same script always gives the same figure, and the client can check it in the script.
+- **Why not always.** With a TC missing, the script time counts Korean speech around the block. Example (1124): the line `큐 @이` has no TC and stands between `15413 큐 …` and a line of 피 with no TC; the next TC is 15435. The script gives 22 s for 7 s of Italian (15423 to 15429). Such a block is billed by the heard speech: it is the best estimate that there is.
+- A block in which no pass heard a line is not billed. Seconds are counted one time where blocks overlap.
+- The run prints the total, the two parts, and how many of the seconds come from ` ??` lines alone, so that share can be held back until an editor confirms those lines. The figure and each block (lines, way, seconds, reason) are in `<work-dir>/speech_duration.json`.
+- `bun src/billing.ts <work-dir> [<work-dir> ...]` computes the figure again for episodes that are already translated. `fix.ts` updates it.
+
+On the five Italy episodes: 189 of 234 blocks are billed by the script and 45 by the heard speech (18 with no TC on the first line, 27 with no TC on the line after the block). The total is 7,205.8 s (120:06).
+
+**Up to 5 December 2026 all lines were billed by the heard speech** (the union of the spans of all lines): 6,545.0 s for the same five episodes, so the rule of blocks gives 10% more, because the script time of a block runs to the next TC and holds the pauses after the speech. `speech_spans_of_all_lines_sec` in `speech_duration.json` keeps the old figure for comparison. Against the earlier deliveries the old figure was 96% in total over the eight Georgia episodes (7,435 s against 7,732 s).
+
+**The speech spans are model output** in tenths of a second, not an acoustic measurement. Two full runs of the eight benchmark episodes differed by 0.4% in total and by up to 3.3% for one episode. A forced aligner does not make them better: on 1123 an independent listen confirmed the start of 69 of 81 lines with the model's times and of 65 with the aligner's times (end: 67 and 58), and the aligner's result changes with the width of the clip (600.8 s with a margin of 2 s, 703.8 s with 8 s). The aligner is reliable for a cut inside a line, where words lie on each side, and not for the edges of a line.
 
 ## Key files
 
@@ -203,6 +218,7 @@ The spans are model output in tenths of a second, not an acoustic measurement. T
 | `src/prompt.ts` | The script-guided listening prompt and its response schema |
 | `src/listen.ts` | `listenOne()` / `listenPass()`: a window, a pass; what to do with a blocked window; the time limit for a window |
 | `src/reconcile.ts` | `decide()`: agreement between passes → reading and confidence |
+| `src/billing.ts` | `billing()`: the billable time, block by block, by the script TCs or by the heard speech; CLI to compute it again |
 | `src/split.ts` | `splitLongLines()`: pairs the sentences, runs the aligner, picks the cuts of a long line; the limits in `SPLIT` |
 | `tools/align/align.sh`, `align.py` | The forced aligner (MMS-300M, Python through `uv`): JSON request on stdin, sentence start times on stdout |
 | `src/resplit.ts` | CLI: split the long lines of an episode that is already translated, deliver again; `splitWorkDir()` and `readingOf()` for `fix.ts` |
@@ -215,7 +231,7 @@ The spans are model output in tenths of a second, not an acoustic measurement. T
 | `src/apply.ts` | CLI: apply a `translations.json` to a HWPX |
 | `src/verify.ts` | CLI: check a translated HWPX against its source and `translations.json` |
 | `src/markers.ts` | CLI: dump markers and scenes as JSON |
-| `src/pipeline.test.ts` | `bun test`: timeline, windows, brief, audio slices, decisions, call wrapper, split of long lines |
+| `src/pipeline.test.ts` | `bun test`: timeline, windows, brief, audio slices, decisions, call wrapper, split of long lines, billable time |
 | `bench/bench.ts` | Benchmark on earlier episodes (see `bench/README.md`) |
 | `tools/hwp2hwpx/convert.sh` | `.hwp` → `.hwpx` (run.ts calls it) |
 
