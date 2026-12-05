@@ -17,6 +17,7 @@
 import fs from "fs";
 import path from "path";
 import { usageReport } from "./llm";
+import { billingSummary } from "./billing";
 import { listSelection, runEpisode, type EpisodeReport } from "./pipeline";
 import { splitSummary } from "./split";
 import { DEFAULT_SELECT, formatStyleReport, parseSelect, ruleText, takeSelectArg } from "./select";
@@ -129,10 +130,7 @@ function print(r: EpisodeReport) {
   );
   console.log(`  confidence high/medium/low: ${r.confidence.high}/${r.confidence.medium}/${r.confidence.low} (low lines carry " ??")`);
   for (const f of r.flagged) console.log(`    ?? #${f.marker} ${f.tc} ${f.speaker}: ${f.text.slice(0, 60)} — ${f.reason}`);
-  console.log(
-    `  billable ${mmss(r.billableSec)} (${r.billableSec} s)` +
-      `${r.billableLowSec ? `, of which ${r.billableLowSec} s come from ?? lines alone` : ""}`,
-  );
+  console.log(`  ${billingSummary(r.billing)}`);
   if (r.split) console.log(`  long lines: ${splitSummary(r.split)}`);
   for (const p of r.problems) console.log(`  NOTE: ${p}`);
   console.log(`  verify: ${r.verify}${r.verify === "OK" ? "" : `\n${r.verifyOutput}`}`);

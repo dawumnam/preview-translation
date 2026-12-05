@@ -1,12 +1,13 @@
 // Tests for the parts that have no model in them: the script timeline, the
-// window plan, the audio slices, the agreement measure, the call wrapper and
-// the split of long lines.
+// window plan, the audio slices, the agreement measure, the call wrapper,
+// the split of long lines and the billable time.
 //   bun test
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import fs from "fs";
 import os from "os";
 import path from "path";
 import { sliceWav, SAMPLE_RATE } from "./audio";
+import { billBlocks, billing } from "./billing";
 import { tidyGlossary } from "./brief";
 import { callJson, copyDelay, resetPace, resetRefusal, setConcurrency } from "./llm";
 import { listenOne, type Candidate } from "./listen";
@@ -717,5 +718,60 @@ describe("long lines", () => {
     expect(r.notSplit[0].reason).toContain("agree on no sentence start");
     expect(t.parts).toBeUndefined();
     fs.rmSync(dir, { recursive: true, force: true });
+  });
+});
+
+describe("billable time", () => {
+  // Four blocks of translation lines. The numbers in the comments are the marker indexes.
+  const BILL = doc([
+    p(["# 식당"]),
+    p(["0100", "주", "@@(이)"], true), // 0  block A: own TC, and the next line has a TC
+    p(["", "주", "@@(이)"], true), //     1  block A
+    p(["0130", "큐", "맛있어요"]),
+    p(["", "주", "@@(이)"], true), //     2  block B: no TC of its own (it shares 0130 with the line above)
+    p(["0200", "큐", "그렇군요"]),
+    p(["0210", "주", "@@(이)"], true), // 3  block C: own TC, but the line after it has no TC
+    p(["", "피", "마무리해 주세요"]),
+    p(["0300", "큐", "네"]),
+    p(["0310", "주", "@@(이)"], true), // 4  block D: no pass heard it
+    p(["0320", "큐", "끝"]),
+  ]);
+  const { lines } = parseScript(BILL, BOLD);
+  const tr = (i: number, start: number, end: number, confidence: Translation["confidence"] = "high"): Translation => ({
+    markerIndex: i, language: "이", charName: "주", timestamp: 0, scene: "식당", speech_start: start, speech_end: end, translation: "번역", confidence,
+  });
+  const all = [tr(0, 61, 70), tr(1, 72, 80), tr(2, 95, 102), tr(3, 131, 140), tr(4, 190, 190, "low")];
+
+  test("a block with both TCs is billed by the script; a block with a TC missing is billed by the heard speech", () => {
+    const blocks = billBlocks(lines, all);
+    expect(blocks.map((b) => [b.markers, b.by, b.seconds])).toEqual([
+      [[0, 1], "script", 30], // TC 0100 to TC 0130
+      [[2], "speech", 7], //     95 s to 102 s: the TC above it also holds a Korean line
+      [[3], "speech", 9], //     131 s to 140 s: the next TC comes only after a line with no TC
+    ]);
+    expect(blocks[1].why).toBe("the first line has no TC of its own");
+    expect(blocks[2].why).toBe("the line after the block has no TC of its own");
+  });
+
+  test("a block that no pass heard is not billed", () => {
+    expect(billBlocks(lines, all).some((b) => b.markers.includes(4))).toBe(false);
+    expect(billBlocks(lines, [tr(0, 60, 60), tr(1, 60, 60)])).toEqual([]);
+    // One heard line is enough for the block.
+    expect(billBlocks(lines, [tr(0, 60, 60), tr(1, 72, 80)]).map((b) => [b.markers, b.by, b.seconds])).toEqual([[[1], "script", 30]]);
+  });
+
+  test("the total, its two parts, and the share of the ?? lines", () => {
+    const b = billing(lines, all);
+    expect([b.billableSec, b.blocksByScript, b.secByScript, b.blocksBySpeech, b.secBySpeech]).toEqual([46, 1, 30, 2, 16]);
+    expect(b.speechSpansSec).toBe(9 + 8 + 7 + 9);
+    expect(b.billableLowSec).toBe(0);
+    // A ?? line in a block with other lines adds nothing by itself; a block of ?? lines alone does.
+    expect(billing(lines, [tr(0, 61, 70, "low"), tr(1, 72, 80), tr(2, 95, 102)]).billableLowSec).toBe(0);
+    expect(billing(lines, [tr(0, 61, 70), tr(1, 72, 80), tr(2, 95, 102, "low")]).billableLowSec).toBe(7);
+  });
+
+  test("seconds are counted one time where a speech span reaches into a block of the script", () => {
+    // Marker 2 was heard from 85 s to 102 s; block A is 60 s to 90 s by the script.
+    expect(billing(lines, [tr(0, 61, 70), tr(2, 85, 102)]).billableSec).toBe(42);
   });
 });

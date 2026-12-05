@@ -16,6 +16,7 @@ import fs from "fs";
 import path from "path";
 import { promisify } from "util";
 import { decodeAudio, mediaDuration } from "./audio";
+import { saveBilling, type Billing } from "./billing";
 import { briefText, makeBrief, type Brief } from "./brief";
 import { extractHwpx, repackHwpx } from "./hwpx";
 import { collect, listenOne, type Candidate, type ListenResult, type PassConfig, type WindowResult } from "./listen";
@@ -79,6 +80,8 @@ export interface EpisodeReport {
   flagged: { marker: number; speaker: string; tc: string; reason: string; text: string }[];
   billableSec: number;
   billableLowSec: number;
+  /** How the billable time is made up (billing.ts): blocks by the script TCs and blocks by the heard speech. */
+  billing: Omit<Billing, "blocks">;
   /** The long lines and what split.ts did with them. null when the step did not run. */
   split: SplitReport | null;
   seconds: Record<string, number>;
@@ -125,22 +128,6 @@ export function cleanText(text: string): string {
     .replace(/\s+\/\s+/g, " ")
     .replace(/\s+/g, " ")
     .trim();
-}
-
-/** Seconds covered by the spans, counted once where they overlap. */
-export function unionSeconds(spans: [number, number][]): number {
-  const s = spans.filter(([a, b]) => b > a).sort((x, y) => x[0] - y[0]);
-  let total = 0;
-  let cur: [number, number] | null = null;
-  for (const [a, b] of s) {
-    if (!cur) cur = [a, b];
-    else if (a <= cur[1]) cur[1] = Math.max(cur[1], b);
-    else {
-      total += cur[1] - cur[0];
-      cur = [a, b];
-    }
-  }
-  return Math.round((cur ? total + cur[1] - cur[0] : total) * 10) / 10;
 }
 
 /** The script as .hwpx in the work directory (converted when it came as .hwp). */
@@ -423,8 +410,8 @@ export async function runEpisode(o: EpisodeOptions): Promise<EpisodeReport> {
   });
   if (!o.keepAudio && verify === "OK") fs.rmSync(pcm, { force: true });
 
-  const spans = (keep: (t: Translation) => boolean): [number, number][] =>
-    translations.filter(keep).map((t) => [t.speech_start!, t.speech_end!]);
+  // The billable time: by the script TCs where a block has them, by the heard speech where not (billing.ts).
+  const { blocks: _blocks, ...bill } = saveBilling(workDir, hwpxPath, lines, translations);
   const conf = { high: 0, medium: 0, low: 0 };
   for (const t of translations) conf[t.confidence]++;
   seconds.total = Math.round((performance.now() - t0) / 100) / 10;
@@ -439,25 +426,12 @@ export async function runEpisode(o: EpisodeOptions): Promise<EpisodeReport> {
         marker: t.markerIndex, speaker: t.charName, tc: clock(t.timestamp),
         reason: decisions.get(t.markerIndex)!.reason, text: t.translation ?? "",
       })),
-    // Billed, as before: the audio each translation was written from, for every
-    // line where speech was heard. A line that no pass heard has no span. The
-    // share that comes from " ??" lines alone is reported apart.
-    billableSec: unionSeconds(spans(() => true)),
-    billableLowSec: Math.round((unionSeconds(spans(() => true)) - unionSeconds(spans((t) => t.confidence !== "low"))) * 10) / 10,
+    billableSec: bill.billableSec,
+    billableLowSec: bill.billableLowSec,
+    billing: bill,
     split,
     seconds, verify, verifyOutput, problems,
   };
   save("report.json", report);
-  save("speech_duration.json", {
-    hwpx_path: hwpxPath,
-    definition:
-      "union over markers of [speech_start, speech_end] from translations.json: the audio each translation was written from, counted once where spans overlap",
-    billable_sec: report.billableSec,
-    billable_min: Math.round((report.billableSec / 60) * 10) / 10,
-    of_which_only_low_confidence_lines_sec: report.billableLowSec,
-    markers: markers.length,
-    markers_low_confidence: conf.low,
-    markers_not_heard: translations.filter((t) => t.speech_end! <= t.speech_start!).length,
-  });
   return report;
 }
